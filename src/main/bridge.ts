@@ -528,7 +528,7 @@ interface Command {
   modelSelection?: ModelSelectionDiagnostic;
   /** One pre-Send clean-address handoff; the browser-session nonce is never a URL marker. */
   modelRecovery?: ModelRecovery;
-  modelRecoverySource?: { owner: string; browser: string; model: string | null; reasoningEffort: ReasoningEffort | null };
+  modelRecoverySource?: { owner: string; browser: string; model: string | null; reasoningEffort: ReasoningEffort | null; expiresAt: number };
   /** Advisory progress may arrive out of order; crossing model selection is irreversible for recovery. */
   modelRecoveryBlocked?: boolean;
   modelRecoveryPreparing?: boolean;
@@ -6027,7 +6027,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const now = Date.now();
       const remaining = commandDeadlineDelay(command, now);
       if (remaining <= 0) return false;
-      const recovery: ModelRecovery = { nonce, browser, sourceOwner: client, model, expiresAt: now + remaining };
+      // A later picker-progress report may renew the ordinary worker bootstrap clock.
+      // Recovery is narrower: it must never extend the original page's advertised
+      // deadline, including by a few milliseconds between redeem and model failure.
+      const expiresAt = Math.min(now + remaining, wanted.expiresAt);
+      if (expiresAt <= now) return false;
+      const recovery: ModelRecovery = { nonce, browser, sourceOwner: client, model, expiresAt };
       const owner = modelRecoveryOwner(recovery);
       const lifecycle = bridgeLifecycleEpoch;
       reason = 'durable transfer failed';
@@ -6281,7 +6286,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         (described.type === 'worker' || (described.type === 'resume' && !described.projectEntry)) &&
         (described.model === 'gpt-6' || described.model === 'gpt-6-thinking') && described.reasoningEffort === 'high' &&
         (!command.modelRecoverySource || command.modelRecoverySource.owner !== client))
-      command.modelRecoverySource = { owner: client, browser: redeemedBrowser, model: described.model, reasoningEffort: described.reasoningEffort };
+      command.modelRecoverySource = { owner: client, browser: redeemedBrowser, model: described.model, reasoningEffort: described.reasoningEffort, expiresAt: described.expiresAt };
     return json(res, 200, { command: described }, origin);
   }
 
