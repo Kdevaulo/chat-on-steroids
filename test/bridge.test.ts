@@ -10426,6 +10426,78 @@ describe('a worker chat that never opens', () => {
     }
   });
 
+  it('persists a retained failed model Refresh before the authenticated HTTP receipt and preserves Resume/Wake after restart', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const { resumeModelSelection, wakeModelSelection } = await import('../src/main/resume-model.js');
+    const previous = getConfig(), browser = 'c'.repeat(32);
+    const reporter = { host: 'browser' as const, browser };
+    try {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const oldModels = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['medium'] }];
+      const initial = catalog.pendingChatModelRequest()!;
+      expect((await request('POST', '/models', {
+        ...reporter, body: { nonce: initial.nonce, models: oldModels }
+      })).status).toBe(200);
+      catalog.requestChatModels(false);
+      const retry = catalog.pendingChatModelRequest()!;
+      expect((await request('POST', '/models', {
+        ...reporter, body: { nonce: retry.nonce, models: null, error: 'picker_unavailable' }
+      })).status).toBe(200);
+      const persisted = await readDurable<any>('chat-models');
+      expect(persisted).toMatchObject({ models: oldModels, refreshFailed: true });
+      catalog.resetChatModelsForTests();
+      await catalog.restoreChatModels();
+      const selected = { model: 'gpt-example', reasoningEffort: 'high' as const };
+      expect(resumeModelSelection(selected)).toEqual(selected);
+      expect(wakeModelSelection(selected)).toEqual(selected);
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+    } finally {
+      catalog.resetChatModelsForTests();
+      await writeDurableNow('chat-models', null);
+      await saveConfig(previous);
+    }
+  });
+
+  it('does not acknowledge failed model Refresh as durably accepted when its immediate disk commit fails', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const durable = await import('../src/main/durable.js');
+    const previous = getConfig(), browser = 'c'.repeat(32);
+    let restoreWrite: (() => void) | undefined;
+    try {
+      await pair();
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      expect((await request('POST', '/models', { host: 'browser', browser,
+        body: { nonce: catalog.pendingChatModelRequest()!.nonce,
+          models: [{ id: 'gpt-example', label: 'GPT Example', efforts: ['medium'] }] }
+      })).status).toBe(200);
+      catalog.requestChatModels(false);
+      const nonce = catalog.pendingChatModelRequest()!.nonce;
+      const original = durable.writeDurableNow;
+      const spy = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value, options) => {
+        if (name === 'chat-models') throw new Error('test: durable failed-refresh fence unavailable');
+        return original(name, value, options);
+      });
+      restoreWrite = () => spy.mockRestore();
+      const rejected = await request('POST', '/models', {
+        host: 'browser', browser, body: { nonce, models: null, error: 'picker_unavailable' }
+      });
+      expect(rejected.status).toBe(503);
+      expect(rejected.body).toMatchObject({ ok: false, error: 'catalog_state_not_durable' });
+      expect(catalog.getChatModels()).toMatchObject({ state: 'ready',
+        error: expect.any(String), models: [{ id: 'gpt-example' }] });
+    } finally {
+      restoreWrite?.();
+      catalog.resetChatModelsForTests();
+      await writeDurableNow('chat-models', null);
+      await saveConfig(previous);
+    }
+  });
+
   it('refuses an in-flight catalog report when the chosen browser changes during its body read', async () => {
     const catalog = await import('../src/main/chat-models.js');
     const previous = getConfig();
@@ -15807,6 +15879,136 @@ describe('unattributed activity recovery', () => {
       probe.mockRestore();
     }
   });
+
+  // Diagnostic-only three-PR interference probe. The page/provider is simulated; this
+  // proves that the HTTP/durable authorities are independent, NOT live native acceptance.
+  it.each([['goal', 'normal'], ['loop', 'normal'], ['goal', 'restart'], ['loop', 'restart'],
+    ['goal', 'damaged'], ['loop', 'damaged']] as const)(
+    'keeps %s closed-tab one-shot independent of failed catalog and unspent High recovery (state=%s)', async (mode, state) => {
+      const previous = getConfig();
+      vi.useFakeTimers();
+      const catalog = await import('../src/main/chat-models.js');
+      try {
+        await pair();
+        const observed = [{ id: 'gpt-6', label: 'GPT-6', efforts: ['high'] }];
+        catalog.requestChatModels(false);
+        const first = catalog.pendingChatModelRequest()!;
+        expect(catalog.observeChatModels({ nonce: first.nonce, models: observed })).toBe(true);
+        catalog.requestChatModels(false);
+        const failed = catalog.pendingChatModelRequest()!;
+        expect(catalog.getChatModels()).toMatchObject({ state: 'pending', models: observed });
+
+        // Another chat's one-time recovery is durably prepared before any Send, then
+        // kept in escrow while this model-catalog request actually fails.
+        spawn({ workers: [{ task: 'bounded unrelated worker', model: 'gpt-6', reasoning_effort: 'high' }],
+          caller: { conversationId: PRIME_CHAT } });
+        await waitForOpened(1);
+        const commandId = pendingCommands()[0]!.id, browser = 'a'.repeat(32), recoveryNonce = 'b'.repeat(32);
+        expect((await request('POST', '/commands/redeem', {
+          browser, body: { id: commandId, client: 'old-doc' }
+        })).status).toBe(200);
+        await request('POST', '/commands/step', {
+          browser, body: { id: commandId, client: 'old-doc', step: 'model' }
+        });
+        const high = { model: 'gpt-6-thinking', effort: 'high' }, instant = { model: 'gpt-6', effort: 'none' };
+        const diagnostic = { attempt: 2, phase: 'close', outcome: 'failed', failure: 'changed', failedPhase: 'close',
+          failedVersion: null, requested: { model: 'gpt-6', effort: 'high' }, resolved: high,
+          before: instant, selected: high, after: instant, targetVersion: null, observedVersion: 'latest',
+          restore: 'not-needed', closed: true, offered: [{ ...high, available: true }],
+          offeredTruncated: false, elapsedMs: 400, visibility: 'visible' };
+        const prepare = await request('POST', '/commands/model-recovery', {
+          browser, body: { id: commandId, client: 'old-doc', nonce: recoveryNonce, diagnostic }
+        });
+        expect(prepare.body.allowed).toBe(true);
+        expect((await request('POST', '/commands/redeem', {
+          browser, body: { id: commandId, client: 'foreign-doc' }
+        })).status).toBe(409);
+
+        expect(catalog.observeChatModels({ nonce: failed.nonce, models: null, error: 'picker_unavailable' })).toBe(true);
+        expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: observed, error: expect.any(String) });
+        if (state !== 'normal') {
+          // Reconstruct the command from disk without preserving its in-memory
+          // owner. The browser's old document must remain retired after restart,
+          // while a fresh same-browser document keeps its single recoverable nonce.
+          // A corrupted nonce must instead be revoked, without harming an
+          // independent Goal/Loop chat's own recovery.
+          await flushDurable();
+          if (state === 'damaged') {
+            const snapshot = await readDurable<any>('bridge-commands');
+            const record = snapshot.commands.find((row: any) => row.id === commandId);
+            expect(record?.modelRecovery?.nonce).toBe(recoveryNonce);
+            record.modelRecovery.nonce = 'damaged';
+            await writeDurableNow('bridge-commands', snapshot);
+          }
+          resetBridgeForTests();
+          await restoreCommands();
+          await pair();
+          setBrowserOpener(async url => { opened.push(url); });
+          expect((await request('POST', '/commands/redeem', {
+            browser, body: { id: commandId, client: 'old-doc' }
+          })).status).toBe(state === 'damaged' ? 404 : 409);
+        }
+
+        // A wholly separate opted-in Goal/Loop must retain its own final and grant
+        // only a single browser-bound open action despite the unrelated failure.
+        const chat = randomUUID(), turn = 'triple-cross-turn';
+        await events(chat, [{ kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high',
+          time: Date.now() }, openTurn(turn)]);
+        const sessionId = (await request('GET', '/activity?conversationId=' + chat)).body.sessionId;
+        const { setSessionKeepRunningWhenClosed } = await import('../src/main/bridge.js');
+        const { goalPendingReplyFor } = await import('../src/main/goal.js');
+        await setSessionAutomation(sessionId, mode, true);
+        await setSessionKeepRunningWhenClosed(sessionId, true, chat);
+        await attributed(chat, false, Date.now());
+        await vi.advanceTimersByTimeAsync(1000);
+        await events(chat, [{ kind: 'assistant_message', messageId: 'triple-cross-final', turnId: turn,
+          time: Date.now(), text: 'More work remains.', final: true, state: 'final',
+          activeNow: true, goalEligible: true }, endTurn(turn, 'completed')]);
+        const owed = goalPendingReplyFor(chat);
+        expect(owed).not.toBeNull();
+        expect((await request('POST', '/closed', {
+          browser, body: { conversationId: chat, manual: true }
+        })).body.ok).toBe(true);
+        const repairs = (await request('GET', '/status', { browser })).body.repairs ?? [];
+        const ticket = repairs.find((x: { conversationId: string }) => x.conversationId === chat);
+        expect(ticket).toMatchObject({ reason: 'no-tab', openOnly: true, requiresClaim: true });
+        const claim = () => request('POST', '/repairs/claim', {
+          browser, body: { token: ticket.token, openOnly: true }
+        });
+        const open = () => request('POST', '/repairs/open', {
+          browser, body: { token: ticket.token, openOnly: true }
+        });
+        expect((await claim()).body.allowed).toBe(true);
+        expect((await claim()).body.allowed).toBe(false);
+        expect((await open()).body.allowed).toBe(true);
+        expect((await open()).body.allowed).toBe(false);
+        await request('GET', '/status?repaired=' + encodeURIComponent(ticket.token) + '&repairAction=reopened',
+          { browser });
+        expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: owed!.replyId });
+        expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: observed, error: expect.any(String) });
+
+        // The original High document remains retired; a new same-browser document
+        // may redeem only the one exact nonce, with no provider bootstrap yet sent.
+        expect((await request('POST', '/commands/redeem', {
+          browser, body: { id: commandId, client: 'foreign-doc', modelRecoveryNonce: 'c'.repeat(32) }
+        })).status).toBe(state === 'damaged' ? 404 : 409);
+        const recovered = await request('POST', '/commands/redeem', {
+          browser, body: { id: commandId, client: 'new-doc', modelRecoveryNonce: recoveryNonce }
+        });
+        if (state === 'damaged') {
+          expect(recovered.status).not.toBe(200);
+        } else {
+          expect(recovered.status).toBe(200);
+          expect(recovered.body.command).toMatchObject({ model: 'gpt-6', reasoningEffort: 'high',
+            modelRecoveryUsed: true });
+        }
+      } finally {
+        catalog.resetChatModelsForTests();
+        vi.useRealTimers();
+        await saveConfig(previous);
+      }
+    }
+  );
 
   // Cross-test of upstream #2361 stalled queue and #2250 opt-in closed-tab one-shot.
   it.each(['goal', 'loop'] as const)('replaces stalled %s ticket with one manual-close reopen', async mode => {
