@@ -18600,6 +18600,46 @@ describe('the fresh chat the app opened', () => {
       expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
     });
 
+    // Actual signed-in isolated catalog on 2026-12-04 reports the family ID
+    // gpt-6-2 with efforts none/medium/high, not gpt-6-2-thinking. The family
+    // request must retain the same native execution-pair proof before Send.
+    it('account-catalog gpt-6-2 High refuses Worker Send when the final native proof fails', async () => {
+      const native = { model: 'gpt-6-2-thinking', effort: 'high' };
+      const seen = await run([{ confirmed: true, resolved: native, after: native }],
+        'worker', 'gpt-6-2', false, false, [false, false]);
+      expect(seen.confirmations).toBeGreaterThanOrEqual(1);
+      expect(seen.steps).not.toContain('sending');
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
+    });
+
+    it('account-catalog gpt-6-2 High refuses Resume after two native close take-backs', async () => {
+      const native = { model: 'gpt-6-2-thinking', effort: 'high' };
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'close',
+        resolved: native, after: { model: native.model, effort: 'medium' } }],
+        'resume', 'gpt-6-2', false, true);
+      expect(seen.picks).toBe(2);
+      expect(seen.steps).not.toContain('model-unconfirmed');
+      expect(seen.steps).not.toContain('inserting');
+      expect(seen.steps).not.toContain('sending');
+      expect(seen.sent.filter(message => message.type === 'model_recovery')).toHaveLength(0);
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
+    });
+
+    it('account-catalog gpt-6-2 High only Sends after both exact native execution ID checks', async () => {
+      const native = { model: 'gpt-6-2-thinking', effort: 'high' };
+      const seen = await run([{ confirmed: true, resolved: native, after: native }],
+        'worker', 'gpt-6-2', false, false, [true, true]);
+      expect(seen.confirmations).toBe(2);
+      expect(seen.confirmationArgs.every(([model, effort]) =>
+        model === native.model && effort === native.effort)).toBe(true);
+      expect(seen.steps).toContain('sending');
+      await live!.hook.flush();
+      const selections = live!.sent.filter(message => message.type === 'events').flatMap(message => message.entries)
+        .filter(entry => entry.event.kind === 'model_selection');
+      expect(selections).toContainEqual(expect.objectContaining({ event: expect.objectContaining({
+        model: native.model, reasoningEffort: native.effort }) }));
+    });
+
     it.each([
       ['an unreadable picker', 'unreadable', 'open'],
       ['a choice that is not offered', 'unavailable', 'enumerate-version'],
