@@ -12668,7 +12668,10 @@
     // A known High take-back is different from an unavailable model (#1952).
     // Remember that proof even when the retry could no longer read the picker.
     const explicitGpt6High = ['gpt-6', 'gpt-6-thinking'].includes(boot.model) && boot.reasoningEffort === 'high';
-    const explicitGpt62High = boot.model === 'gpt-6-2-thinking' && boot.reasoningEffort === 'high';
+    // Native catalog advertises gpt-6-2 as the selectable family id, while
+    // the picker can report gpt-6-2-thinking as the concrete execution id.
+    // Both requests need the same native High proof before insertion and Send.
+    const explicitGpt62High = ['gpt-6-2', 'gpt-6-2-thinking'].includes(boot.model) && boot.reasoningEffort === 'high';
     const guardedHigh = explicitGpt6High || explicitGpt62High;
     let knownHighTakeBack = false, modelInterrupted = false;
     const interruptModelRecovery = event => { if (event.isTrusted) modelInterrupted = true; };
