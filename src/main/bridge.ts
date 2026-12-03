@@ -17,7 +17,7 @@ import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt
 import { CONVERSATION_DELETED } from '../shared/chat-error.js';
 import { prepareSessionPrompt } from './session/prompt.js';
 import { NEW_CHAT, noteAutomaticReply } from './session/automatic-replies.js';
-import { pendingChatModelRequest, observeChatModels, requestChatModels, wantsSelectionCatalog, observeSelectionCatalog } from './chat-models.js';
+import { pendingChatModelRequest, observeChatModels, requestChatModels, wantsSelectionCatalog, observeSelectionCatalog, retryPassiveCatalogOnPageReturn } from './chat-models.js';
 import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
 import { isDeliberateEffort, isProModel } from '../shared/chat-models.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
@@ -72,6 +72,7 @@ import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord } from '../shared/session.js';
 import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-chats.js';
+import { isSessionRemoving } from './session/removal.js';
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
 import { extensionAppearance } from './extension-appearance.js';
 import { effectiveCapabilities, getConfig, updateConfig } from './config.js';
@@ -105,6 +106,9 @@ import {
   goalReplySourceTurn,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
+  goalSwitchIdentity,
+  goalKeepsRunningWhenTabClosed,
+  setGoalKeepRunningNow,
   goalViewFor, goalOutcomeFor,
   pendingGoalReplies,
   recordGoalPickupAttemptNow,
@@ -168,7 +172,7 @@ import {
   requestTurnOwnershipCutoff
 } from './session/store.js';
 import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
-import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
+import { automaticPauseRefusal, automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
 import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
@@ -526,6 +530,35 @@ interface Command {
   progress?: { opened?: 'browser' | 'os'; step?: CommandStep; stepAt?: number; /** When a stage that moved the deadline was reported; a repeated stage leaves it alone. */ stageAt?: number };
   /** Ephemeral picker telemetry: never persisted, replayed, or used to extend a deadline. */
   modelSelection?: ModelSelectionDiagnostic;
+  /** One pre-Send clean-address handoff; the browser-session nonce is never a URL marker. */
+  modelRecovery?: ModelRecovery;
+  modelRecoverySource?: { owner: string; browser: string; model: string | null; reasoningEffort: ReasoningEffort | null; expiresAt: number };
+  /** Advisory progress may arrive out of order; crossing model selection is irreversible for recovery. */
+  modelRecoveryBlocked?: boolean;
+  modelRecoveryPreparing?: boolean;
+}
+
+interface ModelRecovery {
+  nonce: string;
+  browser: string;
+  sourceOwner: string;
+  model: 'gpt-6' | 'gpt-6-thinking';
+  expiresAt: number;
+  cancelled?: true;
+}
+
+function modelRecoveryOwner(recovery: ModelRecovery): string {
+  return 'model-reset:' + recovery.nonce;
+}
+
+function validModelRecovery(value: unknown): value is ModelRecovery {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Partial<ModelRecovery>;
+  return typeof row.nonce === 'string' && /^[a-f0-9]{32}$/.test(row.nonce) &&
+    typeof row.browser === 'string' && /^[a-z0-9]{16,64}$/.test(row.browser) &&
+    typeof row.sourceOwner === 'string' && row.sourceOwner.length > 0 && row.sourceOwner.length <= 64 &&
+    (row.model === 'gpt-6' || row.model === 'gpt-6-thinking') && Number.isFinite(row.expiresAt) &&
+    (row.cancelled === undefined || row.cancelled === true);
 }
 
 /** Why a page held a queued message back, as the log says it (see `/page-note`, 2026-10-30). */
@@ -616,6 +649,7 @@ interface DurableCommandRecord {
   claimedAt: number | null;
   owner: string | null;
   lastError: string | null;
+  modelRecovery?: ModelRecovery;
 }
 
 interface DurableCommandSnapshot {
@@ -629,6 +663,7 @@ export interface BridgeCommand {
   id: string;
   /** Absolute browser-delivery deadline for this leased command. */
   expiresAt: number;
+  modelRecoveryUsed?: true;
   /** Project entry is navigation authority only; the source composer must never receive the brief. */
   projectEntry?: { id: string; sourceConversationId: string };
   kind: 'open-chat' | 'stop-turn';
@@ -788,6 +823,23 @@ const WITHHELD_LOG_MS = 60_000;
 const withheldLoggedAt = new Map<string, number>();
 function chosenBuiltInBrowser(req: http.IncomingMessage): boolean {
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] === 'cos';
+}
+/**
+ * A passive catalog retry spends its only page-return opportunity. Unlike
+ * ordinary /activity recording, it needs the selected browser *kind* itself.
+ * In particular, a Chrome companion must not spend it while the chosen CoS
+ * companion has not yet connected, or while Firefox is the chosen browser.
+ * Chromium's Chrome/Edge/Brave variants cannot be distinguished by these
+ * headers, so this is a conservative kind check, not a new identity grant.
+ */
+function chosenCatalogReporter(req: http.IncomingMessage): boolean {
+  const selected = getConfig().ui.chatBrowser;
+  if (selected === 'cos') return req.headers['x-extension-host'] === 'cos';
+  return req.headers['x-extension-host'] === 'browser' &&
+    geckoExtension(req) === (selected === 'firefox');
+}
+function catalogReporterAllowed(req: http.IncomingMessage): boolean {
+  return chosenCatalogReporter(req) && !notChosenBrowser(req) && !staleCompanion(req);
 }
 /**
  * Which browser a companion request comes from. Every browser shares one pairing token, so each
@@ -2558,6 +2610,9 @@ export type SessionControlsView = {
   conversationId: string;
   automation: 'off' | 'goal' | 'loop';
   loopAfterTurn?: boolean;
+  keepRunningWhenTabClosed?: boolean;
+  canKeepRunningWhenTabClosed?: boolean;
+  closedTabRecoveryStatus?: string;
   proLoopDelivery?: boolean;
   objective: string;
   activeTurnId: string | null;
@@ -2664,6 +2719,15 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   const userRequests = await userRequestViews(sessionId);
   const finishWaiting = await sessionFinishWaiting(sessionId, activeTurnId, id);
   const recovery = await sessionRecoveryCountdowns(sessionId, id);
+  const goalWait = blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
+    : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined);
+  const lastSummary = await stuckSummaryOffer(sessionId, session);
+  // The diagnostic projection must use the current binding, not the snapshot
+  // captured before the asynchronous controls reads above. No await is allowed
+  // after this check: a rebind between here and closedTabStatusFor would log
+  // the old conversation's status and publish stale controls.
+  const closeStatusSession = await getSession(sessionId);
+  if (closeStatusSession?.conversationId !== id) throw new Error('conversation_changed');
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
     queueAtFinish: !blocked && inputPolicy.queueAtFinish, canInject: !blocked && inputPolicy.canInject,
@@ -2671,15 +2735,18 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     finishGoalDraft: getSessionFinishDraft(sessionId, activeTurnId),
     finishWaiting,
     goalDraft: draft ? { stage: draft.stage, model: draft.model, text: draft.text.slice(-8000), error: draft.error } : null,
-    goalWait: blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
-      : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined),
+    goalWait,
     stopPending: commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === activeTurnId),
     objective: goalObjectiveFor(id),
     loopAfterTurn: control.afterTurn,
+    keepRunningWhenTabClosed: goalKeepsRunningWhenTabClosed(id),
+    canKeepRunningWhenTabClosed: (control.own || goalKeepsRunningWhenTabClosed(id)) && blocked !== 'worker' &&
+      (!blocked || goalKeepsRunningWhenTabClosed(id)) && !isSessionRemoving(sessionId),
+    closedTabRecoveryStatus: closedTabStatusFor(id, closeStatusSession),
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId), lastSummary, pageless: pagelessChats.has(id) };
 }
 
 /**
@@ -3198,6 +3265,24 @@ function retryWaitingTabReleases(conversationId?: string): void {
     })();
   }
 }
+export async function setSessionKeepRunningWhenClosed(sessionId: string, enabled: boolean, expectedConversationId: string): Promise<SessionControlsView> {
+  const id = await controlledConversation(sessionId);
+  if (id !== expectedConversationId || isSessionRemoving(sessionId)) throw new Error('conversation_changed');
+  if (enabled && goalBlockReason(id)) throw new Error('chat_blocked');
+  await setGoalKeepRunningNow(id, enabled);
+  // This preference controls only close recovery, not ordinary Goal pickup.
+  // Re-read the committed preference in case a concurrent setter superseded us.
+  if (!goalKeepsRunningWhenTabClosed(id)) {
+    const repair = repairsInFlight.get(id);
+    if (repair && automationCloseRepair(repair) && !repair.openAuthorized && repair.state !== 'done') {
+      finishClosedTabRepair(id, repair, CLOSE_STATUS.cancelled);
+    }
+  }
+  if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  changed();
+  return sessionControlsFor(sessionId);
+}
+
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
   from?: string): Promise<SessionControlsView> {
@@ -3386,7 +3471,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-open-only',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -3601,7 +3686,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, 200, { ok: true, changed }, origin);
   }
   if (route === '/models' && req.method === 'POST') {
-    const accepted = observeChatModels(await readBody(req));
+    // The nonce proves which inspection was requested, not which account/browser
+    // produced it: installed companions share a pairing token. In particular,
+    // a still-running external Chromium must not confirm the CoS catalog while
+    // the built-in companion has not connected. Snapshot selection before
+    // reading, but defer refusal until the bounded body has been consumed:
+    // even an unselected reporter's oversized POST must receive 413 (#2327).
+    // Changing from foreign to selected during the body read grants no authority.
+    const reporterAtStart = catalogReporterAllowed(req);
+    const observation = await readBody(req);
+    // The person may select another browser while the request body is in flight.
+    // Neither the start nor the finish may be owned by a different browser.
+    if (!reporterAtStart || !catalogReporterAllowed(req))
+      return json(res, 409, { ok: false, error: 'catalog_browser_not_selected' }, origin);
+    const accepted = observeChatModels(observation);
     if (accepted) changed();
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
@@ -3759,9 +3857,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
     const temporaryChat = action === 'preserved' && url.searchParams.get('preservedFor') === 'temporary-chat';
     if (repaired) {
-      await confirmRepair(repaired.slice(0, 64), action, temporaryChat);
+      await confirmRepair(repaired.slice(0, 64), action, req, temporaryChat);
     } else if (repairFailed) {
-      await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
+      await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1', req);
     }
     const repairHeld = url.searchParams.get('repairHeld');
     if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
@@ -3797,7 +3895,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ok: true,
         conversations: live,
         stopTurns: await pendingStopCommands(),
-        modelCatalogRequest: otherBrowser ? null : pendingChatModelRequest(),
         // This install's connector names, so the extension recognizes exactly its own traffic.
         connectorNames: connectorNames(getConfig().connectorSuffix),
         // Apps proven to be this install's connectors, so a renamed connector is still recognized.
@@ -3847,7 +3944,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
-        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
+        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, req.headers['x-extension-open-only'] === '1'),
         ...tabPolicy,
         recoveryMonitoring: browserRecoveryMonitoring(),
         // A newer extension build ships with this app. The extension reloads into it on its own
@@ -3858,7 +3955,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         language: getConfig().ui.language ?? null,
         // And its popup in the app's colors and theme (extension-appearance.ts).
         appearance: extensionAppearance(),
-        browserPreferences: getConfig().ui.browserPreferences ?? null
+        browserPreferences: getConfig().ui.browserPreferences ?? null,
+        // Read current authority after the last asynchronous response field.
+        modelCatalogRequest: catalogReporterAllowed(req) ? pendingChatModelRequest() : null
       },
       origin
     );
@@ -3943,6 +4042,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, 200, { ok: outcome !== 'kept', ...(outcome === 'reopen' ? { reopen: true } : {}) }, origin);
   }
   if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment'].includes(route) && req.method === 'POST') {
+    // A paired companion can own Send without being the browser chosen for account-wide models.
+    // Capture catalog provenance before reading the body, as for /models.
+    const catalogReporterAtStart = route === '/input/claim' && catalogReporterAllowed(req);
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
@@ -4025,12 +4127,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (body.authorize === true) {
       const catalogStatus = ['passive', 'picker_without_enumeration', 'incomplete'].find(status => status === body.selectionCatalogStatus);
-      const candidate = (body.selectionCatalog !== undefined || catalogStatus) && !target && !staleCompanion(req) && !notChosenBrowser(req)
+      const candidate = (body.selectionCatalog !== undefined || catalogStatus) && !target &&
+        catalogReporterAtStart && catalogReporterAllowed(req)
         ? (await listInputs()).find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' &&
           row.conversationId === null && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true &&
           !row.branch && !row.lifetime && row.purpose !== 'decision' && !row.recovery) : undefined;
       const ok = await authorizeBrowserInput(body.id, body.owner, target);
-      if (ok && candidate && body.selectionCatalog !== undefined) observeSelectionCatalog(body.selectionCatalog);
+      // Browser selection may change while input authorization awaits its durable write.
+      if (ok && candidate && catalogReporterAllowed(req) && body.selectionCatalog !== undefined) observeSelectionCatalog(body.selectionCatalog);
+      else if (ok && (body.selectionCatalog !== undefined || catalogStatus) &&
+        (!catalogReporterAtStart || !catalogReporterAllowed(req)))
+        logInfo('model discovery selection observation skipped reason=catalog_browser_not_selected');
       else if (ok && candidate && catalogStatus) logInfo(`model discovery selection observation skipped reason=${catalogStatus}`);
       else if (body.selectionCatalog !== undefined) logInfo('model discovery selection observation skipped reason=input_not_owned_or_ineligible');
       return json(res, 200, { ok }, origin);
@@ -4100,6 +4207,42 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
   }
 
+  if (route === '/repairs/open' && req.method === 'POST') {
+    if (staleCompanion(req) || notChosenBrowser(req) || req.headers['x-extension-open-only'] !== '1' || getConfig().ui.browserOnly === true)
+      return json(res, 200, { allowed: false }, origin);
+    let body: unknown;
+    try { body = await readBody(req); } catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    const token = body && typeof body === 'object' ? (body as Record<string, unknown>).token : null;
+    const found = typeof token === 'string' && token.length <= 128
+      ? [...repairsInFlight].find(([, repair]) => automationCloseRepair(repair) && repair.token === token && repair.state === 'handed' && repair.claimed)
+      : undefined;
+    if (!found) return json(res, 200, { allowed: false }, origin);
+    const [id, repair] = found;
+    const browser = browserOf(req);
+    if (!browser || repair.claimBrowser !== browser || repair.closeBrowser !== browser)
+      return json(res, 200, { allowed: false }, origin);
+    const allowed =
+      await automationCloseRepairCurrent(id, repair) &&
+      observationWritesInFlight === 0 && repairsInFlight.get(id) === repair &&
+      repair.state === 'handed' && repair.claimed === true && repair.openAuthorized !== true &&
+      !staleCompanion(req) && !notChosenBrowser(req) && getConfig().ui.browserOnly !== true &&
+      !chatHeldElsewhere(id, browser) && !closedTabCooldown(repair.sessionId) &&
+      closePolicyCurrent(id, repair);
+    // Linearization point: this is a one-shot commitment to opening a page,
+    // not to sending a message. Later Off/Stop cancels future automation, not
+    // an already committed browser call. Never close a potentially adopted tab.
+    if (allowed) {
+      repair.openAuthorized = true;
+      // Charge at authorization, not ACK. A failed or ambiguous browser call cannot
+      // refund the cooldown. Monotonic time survives wall-clock corrections.
+      closedTabOpenedAt.set(repair.sessionId, performance.now());
+      for (const sessionId of closedTabOpenedAt.keys()) if (!closedTabCooldown(sessionId)) closedTabOpenedAt.delete(sessionId);
+    } else if (repairsInFlight.get(id) === repair && repair.state === 'handed' && !repair.openAuthorized) {
+      finishClosedTabRepair(id, repair, closedTabCooldown(repair.sessionId) ? CLOSE_STATUS.cooldown : CLOSE_STATUS.cancelled);
+    }
+    return json(res, 200, { allowed }, origin);
+  }
+
   if (route === '/repairs/claim' && req.method === 'POST') {
     if (staleCompanion(req)) return json(res, 200, { allowed: false }, origin);
     const unchosen = notChosenBrowser(req);
@@ -4110,6 +4253,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const found = [...repairsInFlight].find(([, repair]) => repairNeedsClaim(repair) && repair.token === token && repair.state === 'handed');
     if (!found) return json(res, 200, { allowed: false }, origin);
     const [conversationId, repair] = found;
+    if (automationCloseRepair(repair) && (req.headers['x-extension-open-only'] !== '1' ||
+        !browserOf(req) || repair.closeBrowser !== browserOf(req) ||
+        chatHeldElsewhere(conversationId, browserOf(req)) || getConfig().ui.browserOnly === true))
+      return json(res, 200, { allowed: false }, origin);
     // A browser that is not the chosen one takes no new work (#1516), except thawing its own frozen
     // tab: only the browser holding that tab can, and it opens nothing new (CodeRabbit on #1963).
     if (unchosen && !holdsStalledTab(repair, conversationId, browserOf(req))) {
@@ -4131,7 +4278,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       compactionRepairCurrent(conversationId, repair);
     // An observation still publishing can revoke this handout. Refuse this
     // claim transiently; the same unclaimed token remains eligible to be checked.
-    const allowed = current && observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
+    const allowed = current && (!automationCloseRepair(repair) || await automationCloseRepairCurrent(conversationId, repair)) &&
+      observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed &&
+      (!automationCloseRepair(repair) || (closePolicyCurrent(conversationId, repair) && !closedTabCooldown(repair.sessionId) &&
+        !staleCompanion(req) && !notChosenBrowser(req) && !chatHeldElsewhere(conversationId, browserOf(req))));
     if (!allowed) {
       // The page is there and asked: this offer is not one nobody picked up (#1922). Say why it
       // was refused, once a minute per chat and reason, so "never asked" and "refused" differ.
@@ -4150,6 +4300,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (allowed) {
       repair.claimed = true;
+      if (automationCloseRepair(repair)) {
+        repair.claimBrowser = browserOf(req);
+        repair.closeClaimedAt = performance.now();
+      }
       if (repair.reason === 'assistant-error' && repair.assistantSource)
         turnRepairSpent.set(conversationId, { sessionId: repair.sessionId, turnKey: repair.assistantSource.key, token, at: Date.now() });
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
@@ -4417,6 +4571,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (id) {
+      const closeEpoch = bridgeLifecycleEpoch;
+      // Do not acknowledge a second report before the first close's durable
+      // write. Re-read after it settles; a genuine intervening return is new work.
+      while (closingConversations.has(id)) await closingConversations.get(id);
+      let finished!: () => void, failed!: (error: unknown) => void;
+      const flight = new Promise<void>((resolve, reject) => { finished = resolve; failed = reject; });
+      void flight.catch(() => undefined);
+      closingConversations.set(id, flight);
+      try {
       // Preserve the page's last exact turn verdict before closeConversation removes its live
       // recorder entry. Agent ownership outlives a tab; an open turn is the narrower fact that
       // authorises reopening it.
@@ -4427,6 +4590,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // left open days ago only wakes the ten-minute watchdog (2026-10-09).
       const working = chatIsWorkingNow(id);
       const manual = body['manual'] === true;
+      const closeSwitch = goalSwitchIdentity(id);
+      const closeBrowser = browserOf(req);
+      const prior = manual && goalKeepsRunningWhenTabClosed(id)
+        ? await findSessionByConversation(id, { requireUnique: true }) : null;
+      // A redelivered close is not another departure. A real page return clears
+      // dismissal and can earn a new, independently owned episode.
+      if (prior?.browserRecoveryDismissedAt !== undefined) {
+        return json(res, 200, { ok: true }, origin);
+      }
+      const closeSource = prior && prior.browserRecoveryDismissedAt === undefined && prior.endedAt === null
+        ? automationCloseSources(prior, working)[0] : undefined;
       if (manual) {
         // User departure withdraws activity and pending browser actions. Preserve
         // confirmed receipts so returning cannot refund a reload already carried out.
@@ -4455,8 +4629,32 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const session = await findSessionByConversation(id);
         if (session) await revokeSilenceInputs(session.id);
         if (repairsInFlight.get(id)?.state !== 'done') repairsInFlight.delete(id);
-        logInfo(`bridge: ${id} was closed deliberately; automatic browser recovery is paused until its page returns`);
+        const episode = closeSource && session && prior && session.id === prior.id && session.browserRecoveryDismissedAt !== undefined
+          ? automationCloseEpisode(session.browserRecoveryDismissedAt, closeSource) : null;
+        if (episode && session && closeBrowser && req.headers['x-extension-open-only'] === '1' &&
+            !getConfig().ui.browserOnly && !notChosenBrowser(req) && !staleCompanion(req) &&
+            !chatHeldElsewhere(id, closeBrowser) && !closedTabCooldown(session.id) &&
+            !await conversationWasSuperseded(id) && bridgeDesiredRunning && closeEpoch === bridgeLifecycleEpoch &&
+            closeSwitch === goalSwitchIdentity(id) &&
+            departureAllowsRepairFor(session, 'no-tab', episode) &&
+            queueBrowserRecovery(id, session.id, episode, 'no-tab')) {
+          repairsInFlight.get(id)!.automationSwitch = closeSwitch;
+          repairsInFlight.get(id)!.closeBrowser = closeBrowser;
+          setClosedTabStatus(id, session.id, CLOSE_STATUS.waiting);
+        } else if (session && prior) {
+          setClosedTabStatus(id, session.id, !bridgeDesiredRunning || closeEpoch !== bridgeLifecycleEpoch ? CLOSE_STATUS.cancelled :
+            closedTabCooldown(session.id) ? CLOSE_STATUS.cooldown :
+            !closeBrowser || req.headers['x-extension-open-only'] !== '1' ? CLOSE_STATUS.unavailable :
+              automaticPauseRefusal() ? CLOSE_STATUS.paused : CLOSE_STATUS.notOwed);
+        } else logInfo(`bridge: ${id} was closed deliberately; automatic browser recovery is paused until its page returns`);
       } else await queueMissingTab(id, working);
+      } catch (error) {
+        failed(error);
+        throw error;
+      } finally {
+        if (closingConversations.get(id) === flight) closingConversations.delete(id);
+        finished();
+      }
     }
     return json(res, 200, { ok: true }, origin);
   }
@@ -4513,6 +4711,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // Older extensions omit it; they keep the plain three-minute silence rule.
     const pageGenerating = url.searchParams.get('generating');
     if (pageGenerating === '1' || pageGenerating === '0') notePageGenerating(id, pageGenerating === '1');
+    // The original passive discovery may have expired while no ChatGPT tab existed.
+    // Only a current selected-browser page explicitly reporting idle may trigger
+    // one passive existing-tab retry. Unknown generation state, including from an
+    // older companion, cannot spend this one-shot opportunity.
+    // No new tab, Send authority or infinite wake/reconnect retry is introduced.
+    if (pageGenerating === '0' && catalogReporterAllowed(req)) retryPassiveCatalogOnPageReturn();
     const retiredWorker = retiredWorkerForConversation(id);
     // A page in a browser that may not take new work is handed no tab to open (#1852).
     const opensWork = opensNewWork(req, '/activity', id);
@@ -5022,19 +5226,37 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // server-authored message.
     const destinationCommand = commands.find(command => command.id === body['commandId'] &&
       command.spec.type === 'resume' && command.spec.token === checkpointToken);
-    const destinationTransition = async (transition: () => Promise<boolean>): Promise<boolean> => {
+    const destinationTransition = async (transition: () => Promise<boolean>, granting = false): Promise<boolean> => {
       if (!destinationCommand) return false;
       return writeCommandTransition(destinationCommand, async () => {
+        const lifecycle = bridgeLifecycleEpoch;
+        const recovery = destinationCommand.modelRecovery;
+        const browser = recovery?.browser ?? destinationCommand.modelRecoverySource?.browser;
+        const currentRecovery = () => !recovery || (
+          bridgeLifecycleEpoch === lifecycle && bridgeDesiredRunning && !bridgeShutdownRequested &&
+          commands.includes(destinationCommand) && destinationCommand.modelRecovery === recovery &&
+          destinationCommand.owner === body['client'] && Date.now() < recovery.expiresAt &&
+          !staleCompanion(req) && !notChosenBrowser(req));
         if (!commands.includes(destinationCommand) || !destinationCommand.owner || destinationCommand.owner !== body['client'] ||
+            (browser && browserOf(req) !== browser) ||
+            (recovery && (recovery.cancelled || destinationCommand.owner === modelRecoveryOwner(recovery))) ||
+            (granting && !currentRecovery()) ||
             !continuationClaimedBy(checkpointToken, destinationCommand.id)) return false;
-        return transition();
+        const granted = await transition();
+        if (granting && granted && !currentRecovery()) {
+          // No grant was returned for this checkpoint. Do not let a delayed
+          // durable dispatch outlive the one recovery's authority.
+          await abortContinuationNow(checkpointToken, 'The model recovery expired before Send authorization');
+          return false;
+        }
+        return granted;
       });
     };
     if (body['destinationAttempt'] === true) {
       let result: Awaited<ReturnType<typeof beginContinuationDestinationSendNow>> = null;
-      await destinationTransition(async () => { result = await beginContinuationDestinationSendNow(checkpointToken); return !!result; });
+      const available = await destinationTransition(async () => { result = await beginContinuationDestinationSendNow(checkpointToken); return result?.allowed === true; }, true);
       const accepted = result as Awaited<ReturnType<typeof beginContinuationDestinationSendNow>>;
-      return accepted
+      return accepted && (available || !accepted.allowed)
         ? json(
             res,
             200,
@@ -5044,7 +5266,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         : json(res, 409, { error: 'destination_send_not_available' }, origin);
     }
     if (body['destinationDispatch'] === true) {
-      const armed = await destinationTransition(() => dispatchContinuationDestinationSendNow(checkpointToken));
+      const armed = await destinationTransition(() => dispatchContinuationDestinationSendNow(checkpointToken), true);
       return json(
         res,
         armed ? 200 : 409,
@@ -5058,7 +5280,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // not after the quarter-hour the lease was measured for, and for a manual Compact & Resume
       // as much as an automatic one: the ticket exists to land the brief, and Cancel is there
       // for a user who meant the Escape.
-      const released = await destinationTransition(() => releaseContinuationDestinationSendNow(checkpointToken));
+      const recoveryExhausted = !!destinationCommand?.modelRecovery;
+      const released = await destinationTransition(() => recoveryExhausted
+        ? abortContinuationNow(checkpointToken, 'Model recovery exhausted; the destination lost its unsent brief')
+        : releaseContinuationDestinationSendNow(checkpointToken));
       if (released) {
         const entry = continuationByToken(checkpointToken);
         for (const command of commands.filter(
@@ -5066,11 +5291,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         )) {
           retire(command, 'the page lost the brief before Send; nothing was sent');
         }
-        if (entry) {
+        if (entry && !recoveryExhausted) {
           queueResumeCommand(entry.sessionId, checkpointToken);
           void deliver();
         }
-        logInfo(
+        if (!recoveryExhausted) logInfo(
           `bridge: the brief for ${entry?.sessionId ?? checkpointToken.slice(0, 8)} was lost before Send — offering it to a fresh chat`
         );
       }
@@ -5933,6 +6158,92 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // app opened it for. The id is not a credential — this route is behind the same bearer
   // token as everything else — it is a correlation marker, which is why a leaked URL or a
   // synced history entry is worth nothing on its own.
+  if (route === '/commands/model-recovery' && req.method === 'POST') {
+    const refuse = (reason: string) => {
+      logInfo('bridge: clean-address model recovery refused — ' + reason);
+      return json(res, 200, { allowed: false }, origin);
+    };
+    if (staleCompanion(req) || notChosenBrowser(req)) return refuse('incompatible companion or browser');
+    let body: Record<string, unknown>;
+    try { body = await readBody(req) as Record<string, unknown>; }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    const command = commands.find(entry => entry.id === body.id);
+    const browser = browserOf(req);
+    const parsed = modelSelectionDiagnostic.safeParse(body.diagnostic);
+    const nonce = body.nonce, client = body.client;
+    if (!command || !browser || !parsed.success || typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce) ||
+        typeof client !== 'string' || !client || client.length > 64)
+      return refuse('invalid command, identity or diagnostic');
+    const trace = parsed.data;
+    let reason = 'command ownership changed';
+    const allowed = await writeCommandTransition(command, async () => {
+      if (!commands.includes(command) || command.owner !== client || command.modelRecovery || command.modelRecoveryBlocked ||
+          command.modelRecoverySource?.owner !== client || command.modelRecoverySource.browser !== browser ||
+          command.progress?.step !== 'model' || command.claimedAt === null ||
+          !bridgeDesiredRunning || bridgeShutdownRequested || staleCompanion(req) || notChosenBrowser(req)) return false;
+      reason = 'not an unattempted fresh non-Project bootstrap';
+      const spec = command.spec, continuation = spec.type === 'resume' ? continuationByToken(spec.token) : null;
+      if (spec.type !== 'worker' && !(spec.type === 'resume' && continuation && !continuation.project &&
+          continuation.destinationSend.state === 'not-attempted')) return false;
+      // The request already handed to this document is immutable even if the
+      // catalog refreshes between redeem and the failed picker read.
+      reason = 'no exact repeated High take-back';
+      const wanted = command.modelRecoverySource;
+      const model = wanted?.model;
+      if ((model !== 'gpt-6' && model !== 'gpt-6-thinking') || wanted?.reasoningEffort !== 'high' ||
+          trace.requested.model !== model || trace.requested.effort !== 'high' || trace.attempt !== 2 ||
+          trace.outcome !== 'failed' || trace.failure !== 'changed' || trace.failedPhase !== 'close' || trace.closed !== true ||
+          trace.resolved?.model !== 'gpt-6-thinking' || trace.resolved.effort !== 'high' ||
+          trace.selected?.model !== 'gpt-6-thinking' || trace.selected.effort !== 'high' ||
+          !trace.after || (trace.after.model === trace.selected.model && trace.after.effort === trace.selected.effort)) return false;
+      reason = 'original deadline expired';
+      const now = Date.now();
+      const remaining = commandDeadlineDelay(command, now);
+      if (remaining <= 0) return false;
+      // A later picker-progress report may renew the ordinary worker bootstrap clock.
+      // Recovery is narrower: it must never extend the original page's advertised
+      // deadline, including by a few milliseconds between redeem and model failure.
+      const expiresAt = Math.min(now + remaining, wanted.expiresAt);
+      if (expiresAt <= now) return false;
+      const recovery: ModelRecovery = { nonce, browser, sourceOwner: client, model, expiresAt };
+      const owner = modelRecoveryOwner(recovery);
+      const lifecycle = bridgeLifecycleEpoch;
+      reason = 'durable transfer failed';
+      command.modelRecoveryPreparing = true;
+      try {
+        await writeDurableNow(COMMANDS_STATE, commandSnapshot({ commandOverride: {
+          command, record: { ...durableCommand(command), owner, modelRecovery: recovery }
+        } }));
+        if (!commands.includes(command)) { persistCommands(); return false; }
+        // The disk now retired the old document even if this response is lost.
+        command.owner = owner;
+        command.modelRecovery = recovery;
+        if (Date.now() >= recovery.expiresAt || lifecycle !== bridgeLifecycleEpoch ||
+            !bridgeDesiredRunning || bridgeShutdownRequested || staleCompanion(req) || notChosenBrowser(req)) {
+          // The write itself can outlast the original authority. Record a spent,
+          // revoked recovery rather than letting a later clock rollback or restart adopt it.
+          reason = 'authority expired or changed during durable transfer';
+          command.modelRecovery = { ...recovery, cancelled: true };
+          await writeDurableNow(COMMANDS_STATE, commandSnapshot());
+          if (bridgeDesiredRunning && !bridgeShutdownRequested) armDeadline(command);
+          changed();
+          return false;
+        }
+      } catch (error) {
+        persistCommands();
+        return false;
+      } finally {
+        command.modelRecoveryPreparing = false;
+      }
+      if (!commands.includes(command)) return false;
+      armDeadline(command);
+      logInfo(`bridge: ${specKey(command.spec)} will retry its requested High once on a clean address before Send`);
+      changed();
+      return true;
+    });
+    return allowed ? json(res, 200, { allowed }, origin) : refuse(reason);
+  }
+
   if (route === '/commands/redeem' && req.method === 'POST') {
     if (staleCompanion(req)) return json(res, 409, { error: 'stale_extension_build' }, origin);
     if (notChosenBrowser(req)) return json(res, 409, { error: 'not_chosen_browser' }, origin);
@@ -6000,16 +6311,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // it, and two replacement chats for one session is the failure the whole continuation
     // transaction exists to make impossible.
     if (!client) return json(res, 400, { error: 'bad_client' }, origin);
+    if (command.modelRecoverySource?.owner === client && browserOf(req) !== command.modelRecoverySource.browser)
+      return json(res, 409, { error: 'command_taken' }, origin);
     // The bootstrap has provably not been typed yet, so a fresh document may take the tab's
     // place — the page that held it is gone, or was never able to type at all.
-    const resumeTakeover = Boolean(resumeFence && sendUnattempted(resumeFence.destinationSend));
+    const recovery = command.modelRecovery;
+    const recoveryTakeover = !!recovery && !recovery.cancelled && command.owner === modelRecoveryOwner(recovery) &&
+      browserOf(req) === recovery.browser && body.modelRecoveryNonce === recovery.nonce &&
+      client !== recovery.sourceOwner && client !== modelRecoveryOwner(recovery) &&
+      !reportedConversation && body.projectEntry !== true && Date.now() < recovery.expiresAt;
+    if (recovery && (recovery.cancelled || browserOf(req) !== recovery.browser || Date.now() >= recovery.expiresAt ||
+        (command.owner === modelRecoveryOwner(recovery) ? !recoveryTakeover : command.owner !== client)))
+      return json(res, 409, { error: 'model_recovery_not_owned' }, origin);
+    const resumeTakeover = recoveryTakeover || Boolean(!recovery && resumeFence && sendUnattempted(resumeFence.destinationSend));
     if (command.owner && command.owner !== client && !resumeTakeover) {
       return json(res, 409, { error: 'command_taken' }, origin);
     }
     // Renew rather than count another attempt: the app already spent one opening this page,
     // and this is that same attempt arriving. The lease is durable *before* the bootstrap is
     // handed over, so an app restart cannot reopen the same command into a second tab.
-    const claimedAt = Date.now();
+    const claimedAt = recovery ? command.claimedAt! : Date.now();
     if (command.spec.type === 'revive') {
       const claimed = await persistRevivalRedeem(command, client, claimedAt);
       if (claimed === 'stale') {
@@ -6026,7 +6347,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (claimed === 'lease-not-durable') {
         return json(res, 503, { error: 'command_lease_not_durable', retryable: true }, origin);
       }
-    } else if (!(await persistCommandLease(command, client, claimedAt, resumeTakeover))) {
+    } else if (!(await persistCommandLease(command, client, claimedAt, resumeTakeover, recoveryTakeover ? recovery : undefined))) {
       if (command.owner && command.owner !== client && !resumeTakeover) {
         return json(res, 409, { error: 'command_taken' }, origin);
       }
@@ -6125,9 +6446,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (command.lastError?.startsWith("the person's send check")) { command.lastError = null; changed(); }
     }
     const liveResume = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
+    if (!commands.includes(command) || command.owner !== client ||
+        (command.modelRecovery && (command.modelRecovery.cancelled || Date.now() >= command.modelRecovery.expiresAt)))
+      return json(res, 409, { error: 'command_taken' }, origin);
     if (command.spec.type === 'resume' && (!liveResume || !sendUnattempted(liveResume.destinationSend)))
       return json(res, 409, { error: 'command_already_sent', final: true }, origin);
     if (described.text.length > MAX_CHATGPT_MESSAGE_CHARS) return json(res, 409, { error: 'command_text_too_large', message: 'The complete prompt and task exceed the browser message limit.' }, origin);
+    const redeemedBrowser = browserOf(req);
+    if (command.modelRecoverySource?.owner === client && redeemedBrowser !== command.modelRecoverySource.browser)
+      return json(res, 409, { error: 'command_taken' }, origin);
+    if (!command.modelRecovery && redeemedBrowser &&
+        (described.type === 'worker' || (described.type === 'resume' && !described.projectEntry)) &&
+        (described.model === 'gpt-6' || described.model === 'gpt-6-thinking') && described.reasoningEffort === 'high' &&
+        (!command.modelRecoverySource || command.modelRecoverySource.owner !== client))
+      command.modelRecoverySource = { owner: client, browser: redeemedBrowser, model: described.model, reasoningEffort: described.reasoningEffort, expiresAt: described.expiresAt };
     return json(res, 200, { command: described }, origin);
   }
 
@@ -6205,10 +6537,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
     if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    const recoveryBrowser = command.modelRecovery?.browser ?? command.modelRecoverySource?.browser;
+    if (command.modelRecoveryPreparing || (recoveryBrowser && browserOf(req) !== recoveryBrowser))
+      return json(res, 200, { ok: false }, origin);
     if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
     // Telemetry returns before execution progress can renew any deadline.
     if (diagnosticOnly) return json(res, 200, { ok: observeModelSelection(command, body.modelSelection) }, origin);
     if (!step) return json(res, 200, { ok: false }, origin);
+    if (['model-unconfirmed', 'composer-after-model', 'inserting', 'sending'].includes(step))
+      command.modelRecoveryBlocked = true;
     // Final failure details share the continuation step, so a delayed telemetry RPC cannot lose them.
     if (step === 'model-unconfirmed') observeModelSelection(command, body.modelSelection);
     const previousStep = command.progress?.step;
@@ -6265,6 +6602,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       : null;
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
     const conversation = conversationId(body['conversationId']);
+    // A cancellation/ACK cannot observe the old owner while its durable reset is in flight.
+    if (commands.some(command => command.id === id && command.modelRecoveryPreparing))
+      await Promise.allSettled([...commandWrites.values()]);
     const priorReceipt = receiptFor(id);
     if (priorReceipt) {
       // A receipt is the final answer to an ambiguous/lost ACK response. It is replayable only
@@ -6304,12 +6644,41 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // the command has since been superseded/released or another document owns it: accepting
     // a delayed ACK from the old page could otherwise bind a worker or commit a continuation
     // to the wrong chat after ownership had moved.
-    if (ownedCommand && client && ownedCommand.owner !== client) {
+    const recovery = ownedCommand.modelRecovery;
+    const recoveryCancelled = recovery && ownedCommand.owner === modelRecoveryOwner(recovery) &&
+      status === 'failed' && rawDetail === 'model-recovery-cancelled' && !conversation &&
+      client === recovery.sourceOwner && browserOf(req) === recovery.browser;
+    if (recoveryCancelled && recovery) {
+      const cancelled = await writeCommandTransition(ownedCommand, async () => {
+        if (!commands.includes(ownedCommand) || ownedCommand.modelRecovery !== recovery ||
+            ownedCommand.owner !== modelRecoveryOwner(recovery)) return false;
+        const stopped: ModelRecovery = { ...recovery, cancelled: true };
+        await writeDurableNow(COMMANDS_STATE, commandSnapshot({ commandOverride: {
+          command: ownedCommand, record: { ...durableCommand(ownedCommand), owner: client, modelRecovery: stopped }
+        } }));
+        ownedCommand.modelRecovery = stopped;
+        ownedCommand.owner = client;
+        return true;
+      }).catch(() => { persistCommands(); return false; });
+      if (!cancelled) return json(res, 409, { error: 'command_owner_changed' }, origin);
+    }
+    if (ownedCommand.modelRecovery?.cancelled && status !== 'failed')
+      return json(res, 409, { error: 'command_owner_changed' }, origin);
+    if (recovery && (!client || browserOf(req) !== recovery.browser ||
+        (ownedCommand.owner === modelRecoveryOwner(recovery) && !recoveryCancelled)))
+      return json(res, 409, { error: 'command_owner_changed' }, origin);
+    if (ownedCommand && client && ownedCommand.owner !== client && !recoveryCancelled) {
       return json(res, 409, { error: 'command_owner_changed' }, origin);
     }
     if (ownedCommand && client && ownedCommand.claimedAt === null) {
       return json(res, 409, { error: 'command_not_leased' }, origin);
     }
+    if (ownedCommand.modelRecoverySource?.owner === ownedCommand.owner &&
+        (!client || browserOf(req) !== ownedCommand.modelRecoverySource.browser))
+      return json(res, 409, { error: 'command_owner_changed' }, origin);
+    // An ACK is no longer a model-selection operation. Fence recovery before
+    // origin recording or another asynchronous side effect can yield.
+    ownedCommand.modelRecoveryBlocked = true;
     if (ownedCommand.spec.type === 'stop') {
       if (!client || conversation !== ownedCommand.spec.conversationId || body.turnId !== ownedCommand.spec.turnId)
         return json(res, 409, { error: 'stop_identity_changed' }, origin);
@@ -6346,6 +6715,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (client && command.owner !== client) {
       return json(res, 409, { error: 'command_owner_changed' }, origin);
     }
+    if (command.modelRecoveryPreparing) return json(res, 503, { error: 'model_recovery_preparing', retryable: true }, origin);
 
     let receipt: CommandReceipt;
     if (status === 'sent') {
@@ -7386,6 +7756,13 @@ export async function stopBridge(): Promise<void> {
     if (silenceTimer) clearTimeout(silenceTimer);
     silenceTimer = null;
     setCallAttributionListener(null);
+    // Teardown revokes every in-memory token. Publish the terminal state before
+    // clearing those tokens: an unspent offer is cancelled, while a committed
+    // browser call is ambiguous without its receipt and cannot be retried.
+    for (const [id, repair] of repairsInFlight) {
+      if (automationCloseRepair(repair) && repair.state !== 'done')
+        finishClosedTabRepair(id, repair, repair.openAuthorized ? CLOSE_STATUS.unconfirmed : CLOSE_STATUS.cancelled);
+    }
     clearUnattributedIncident();
     await Promise.all([drainBridgeListener(instance), ...bridgeDrains]);
     logInfo('bridge stopped');
@@ -7424,7 +7801,8 @@ function durableCommand(command: Command): DurableCommandRecord {
     phase: commandPhase(command),
     claimedAt: command.claimedAt,
     owner: command.owner,
-    lastError: command.lastError
+    lastError: command.lastError,
+    ...(command.modelRecovery ? { modelRecovery: command.modelRecovery } : {})
   };
 }
 
@@ -7503,10 +7881,14 @@ async function persistCommandLease(
   command: Command,
   owner: string | null,
   claimedAt: number,
-  allowOwnerTakeover = false
+  allowOwnerTakeover = false,
+  recoveryTakeover?: ModelRecovery
 ): Promise<boolean> {
   return writeCommandTransition(command, async () => {
     if (!commands.includes(command)) return false;
+    if (command.modelRecovery && (command.modelRecovery.cancelled || (recoveryTakeover
+      ? command.modelRecovery !== recoveryTakeover || command.owner !== modelRecoveryOwner(recoveryTakeover) || Date.now() >= recoveryTakeover.expiresAt
+      : command.owner !== owner || command.owner === modelRecoveryOwner(command.modelRecovery)))) return false;
     if (owner !== null && command.owner !== null && command.owner !== owner && !allowOwnerTakeover) return false;
     const record: DurableCommandRecord = {
       ...durableCommand(command),
@@ -7527,6 +7909,7 @@ async function persistCommandLease(
     if (!commands.includes(command)) return false;
     command.claimedAt = claimedAt;
     command.owner = owner;
+    if (recoveryTakeover) command.modelSelection = undefined;
     return true;
   });
 }
@@ -7645,6 +8028,9 @@ async function finalizeCommand(command: Command, receipt: CommandReceipt): Promi
     command.timer = null;
     commands = commands.filter((entry) => entry !== command);
     commandReceipts = [...commandReceipts.filter((entry) => entry.id !== receipt.id), receipt].slice(-MAX_COMMAND_RECEIPTS);
+    if (command.modelRecovery && receipt.outcome === 'terminal-failure') {
+      logWarn('bridge: clean-address model recovery exhausted — terminal failure after the one permit; no further transfer');
+    }
     // A fresh-turn Stop the page could not send protects nothing any more: no stop and no continue
     // follow, so its chat's calls run again at once (CodeRabbit on #1954). A Stop that went out keeps
     // the fence until its stopped end is processed, which files the continue.
@@ -8955,6 +9341,7 @@ async function fileSilenceInputTicket(conversationId: string, now: number, liste
  * call or observed turn takes over the clock exactly as for any working chat.
  */
 function armResumedChat(sessionId: string, conversationId: string): void {
+  forgetClosedTabStatuses(sessionId);
   grantActivity(conversationId, sessionId);
   logInfo(`bridge: resumed chat ${conversationId} armed — expecting its first attributed call`);
 }
@@ -9277,6 +9664,12 @@ const UNATTRIBUTED_REQUEST_MEMORY = 500;
 
 /** One existing browser-action owner per chat: queued, issued, or acknowledged. */
 interface Repair {
+  automationSwitch?: object;
+  closeBrowser?: string;
+  claimBrowser?: string | null;
+  openAuthorized?: boolean;
+  closeClaimedAt?: number;
+  closeProgressWrite?: Promise<void>;
   /** Reference to the existing work owner, invalidated when genuine activity replaces it. */
   silenceGrant?: ActivityGrant;
   /** The authored question owns transport recovery across document-local generation changes. */
@@ -9339,6 +9732,121 @@ interface Repair {
 const TURN_SCOPED_REPAIRS: ReadonlySet<Repair['reason']> = new Set(['unattributed', 'assistant-error']);
 
 const repairsInFlight = new Map<string, Repair>();
+const closingConversations = new Map<string, Promise<void>>();
+// Existing three-minute browser recovery interval; <=20 permits in any rolling
+// hour. Key by the stable session so C&R does not reset the budget. A new
+// process conservatively refuses permits for a full interval: restarting
+// after a lost ACK or failed browser call cannot refund a previous permit.
+export const CLOSED_TAB_MAX_REOPENS_PER_HOUR = 60 * 60_000 / BROWSER_RECOVERY_COOLDOWN_MS;
+const closedTabOpenedAt = new Map<string, number>();
+let closedTabInitialHoldUntil = performance.now() + BROWSER_RECOVERY_COOLDOWN_MS;
+function closedTabCooldown(sessionId: string): boolean {
+  const at = closedTabOpenedAt.get(sessionId);
+  const now = performance.now();
+  return now < closedTabInitialHoldUntil || (at !== undefined && now - at < BROWSER_RECOVERY_COOLDOWN_MS);
+}
+const CLOSE_STATUS = {
+  waiting: 'Waiting to reopen the closed tab once.',
+  browserClosed: 'The browser is closed or disconnected. Recovery waits until you open it.',
+  cooldown: 'The tab was not reopened: recovery is limited to once every three minutes.',
+  paused: 'The tab was not reopened: automatic work is paused.',
+  notOwed: 'The tab was not reopened: no current authorized Goal or Loop work.',
+  unavailable: 'The tab was not reopened: this browser cannot safely recover it.',
+  cancelled: 'The tab was not reopened: recovery permission was withdrawn.',
+  present: 'The tab was already open again. Nothing was reloaded.',
+  reopened: 'The app reopened the closed tab.',
+  failed: 'The tab could not be reopened. Open it yourself to resume work.',
+  unconfirmed: 'The browser did not confirm the reopen. No further attempt was authorized.'
+} as const;
+const closeStatuses = new Map<string, { sessionId: string; text: string }>();
+// The displayed reason can change independently of the repair decision (for
+// example on disconnect). Track diagnostic observations, never authorization.
+const loggedCloseStatuses = new Map<string, { sessionId: string; text: string }>();
+function logClosedTabStatus(id: string, sessionId: string, text: string | undefined): void {
+  const previous = loggedCloseStatuses.get(id);
+  if (text === undefined) {
+    loggedCloseStatuses.delete(id);
+    return;
+  }
+  // A repeated observation keeps its bounded diagnostic receipt recent. Map.set
+  // alone does not move an existing key to the end of insertion order.
+  loggedCloseStatuses.delete(id);
+  loggedCloseStatuses.set(id, { sessionId, text });
+  if (loggedCloseStatuses.size > 500) loggedCloseStatuses.delete(loggedCloseStatuses.keys().next().value!);
+  if (previous?.sessionId === sessionId && previous.text === text) return;
+  logInfo(`bridge: ${id}: ${text}`);
+}
+function setClosedTabStatus(id: string, sessionId: string, text: string): void {
+  if (isSessionRemoving(sessionId)) return;
+  const previous = closeStatuses.get(id);
+  closeStatuses.delete(id);
+  closeStatuses.set(id, { sessionId, text });
+  if (closeStatuses.size > 500) closeStatuses.delete(closeStatuses.keys().next().value!);
+  if (previous?.sessionId === sessionId && previous.text === text) return;
+  logClosedTabStatus(id, sessionId, text);
+  changed();
+}
+function closedTabStatusFor(id: string, session: SessionSummary): string | undefined {
+  // A session can move to a replacement conversation. Never reuse the old
+  // diagnostic observation for the new binding.
+  for (const [other, row] of loggedCloseStatuses) {
+    if (other !== id && row.sessionId === session.id) loggedCloseStatuses.delete(other);
+  }
+  for (const [other, row] of closeStatuses) {
+    if (other !== id && row.sessionId === session.id) closeStatuses.delete(other);
+  }
+  if (isSessionRemoving(session.id)) {
+    forgetClosedTabStatuses(session.id);
+    return undefined;
+  }
+  const text = projectClosedTabStatus(id, session);
+  logClosedTabStatus(id, session.id, text);
+  return text;
+}
+export function forgetClosedTabStatuses(sessionId: string): void {
+  for (const [id, row] of loggedCloseStatuses) {
+    if (row.sessionId === sessionId) loggedCloseStatuses.delete(id);
+  }
+  for (const [id, row] of closeStatuses) {
+    if (row.sessionId === sessionId) closeStatuses.delete(id);
+  }
+}
+function projectClosedTabStatus(id: string, session: SessionSummary): string | undefined {
+  const row = closeStatuses.get(id);
+  if (row?.sessionId !== session.id) {
+    // A restarted app has no open authorization to resume. Preserve the
+    // deliberate-close fence and explain why a disconnected browser waits.
+    if (session.browserRecoveryDismissedAt !== undefined && goalKeepsRunningWhenTabClosed(id))
+      return !browserPresent() && !browserWakeConnected() ? CLOSE_STATUS.browserClosed : CLOSE_STATUS.notOwed;
+    return undefined;
+  }
+  closeStatuses.delete(id);
+  closeStatuses.set(id, row);
+  if (row.text === CLOSE_STATUS.waiting && session.browserRecoveryDismissedAt !== undefined &&
+      !browserPresent() && !browserWakeConnected()) return CLOSE_STATUS.browserClosed;
+  return row.text;
+}
+function finishClosedTabRepair(id: string, repair: Repair, text: string): void {
+  if (repairsInFlight.get(id) !== repair || repair.state === 'done') return;
+  repair.state = 'done';
+  setClosedTabStatus(id, repair.sessionId, text);
+  // Receipt/progress failure cannot re-arm a spent permit.
+  void writeClosedTabProgress(id, repair, text);
+}
+function writeClosedTabProgress(id: string, repair: Repair, text: string): Promise<void> {
+  // The terminal decision can arrive during the waiting-row write. Serialize
+  // this one row so a delayed success/failure cannot repaint it as waiting.
+  const write = (repair.closeProgressWrite ?? Promise.resolve()).then(() =>
+    updateRepairProgress(id, repair, text)).catch(() => logWarn('bridge: closed-tab recovery status could not be saved'));
+  repair.closeProgressWrite = write;
+  return write;
+}
+function closePolicyCurrent(id: string, repair: Repair): boolean {
+  return bridgeDesiredRunning && !bridgeShutdownRequested && !isSessionRemoving(repair.sessionId) && repair.automationSwitch !== undefined &&
+    repair.automationSwitch === goalSwitchIdentity(id) && goalKeepsRunningWhenTabClosed(id) &&
+    goalSwitchFor(id).own && goalActiveFor(id) && !stopRequestedFor(id) && !approvalCardWaiting(id) &&
+    !automaticPauseRefusal() && !continuationForSession(repair.sessionId) && !goalDraftNeedsIntervention(id);
+}
 /** Exact provider Retry-After deadline for conversation-history reads. It delays browser recovery; it never creates one. */
 const providerHistoryBackoffUntil = new Map<string, number>();
 /*
@@ -9459,12 +9967,75 @@ function departureAllowsRepair(session: SessionSummary): boolean {
   return session.browserRecoveryDismissedAt === undefined;
 }
 
+const AUTOMATION_CLOSE_PREFIX = 'no-tab:automation-close:';
+function automationCloseRepair(repair: Pick<Repair, 'reason' | 'episode'>): boolean {
+  return repair.reason === 'no-tab' && repair.episode.startsWith(AUTOMATION_CLOSE_PREFIX);
+}
+
+function automationCloseEpisode(at: number, source: string): string {
+  return `${AUTOMATION_CLOSE_PREFIX}${at}:${source}`;
+}
+
+/** The opt-in is not a blanket tab lease. Only explicit per-chat automation and
+ * its exact running turn or accepted reply can earn a reopen. */
+function automationCloseSources(session: SessionSummary, working: boolean): string[] {
+  const id = session.conversationId;
+  if (!id || isSessionRemoving(session.id) || !goalKeepsRunningWhenTabClosed(id) || !goalSwitchFor(id).own ||
+      !goalActiveFor(id) || session.origin?.kind === 'worker' || session.origin?.kind === 'helper' ||
+      stopRequestedFor(id) || approvalCardWaiting(id) || automaticPauseRefusal() || (!session.activeTurnId && session.lastTurnOutcome === 'stopped') ||
+      continuationForSession(session.id) || goalDraftNeedsIntervention(id)) return [];
+  const pending = goalPendingReplyFor(id);
+  const sources: string[] = [];
+  if (pending && !pending.pickupStoppedAt && (!session.activeTurnId || session.activeTurnId === (pending.silenceSourceTurnId ?? pending.turnId))) {
+    sources.push(`reply:${pending.acceptedAt}:${pending.replyId}`);
+    // A running source may finish while its page is away. Its own final still
+    // authorizes the same reopen, never a later turn's reply.
+    sources.push(`turn:${pending.silenceSourceTurnId ?? pending.turnId}`);
+  }
+  if (working && session.activeTurnId) sources.push(`turn:${session.activeTurnId}`);
+  return sources;
+}
+
+/** Recheck the exact source after asynchronous reads and before the browser acts. */
+async function automationCloseRepairCurrent(id: string, repair: Repair): Promise<boolean> {
+  if (!automationCloseRepair(repair)) return true;
+  const current = async (): Promise<SessionSummary | null> => {
+    const session = await getSession(repair.sessionId);
+    return session?.conversationId === id && departureAllowsRepairFor(session, repair.reason, repair.episode) &&
+      repairsInFlight.get(id) === repair && repair.automationSwitch !== undefined &&
+      repair.automationSwitch === goalSwitchIdentity(id) ? session : null;
+  };
+  const session = await current();
+  if (!session || await conversationWasSuperseded(id)) return false;
+  const pending = goalPendingReplyFor(id);
+  const mode = goalSwitchFor(id).mode;
+  if (pending && session.browserRecoveryDismissedAt !== undefined &&
+      (repair.episode === automationCloseEpisode(session.browserRecoveryDismissedAt, `reply:${pending.acceptedAt}:${pending.replyId}`) ||
+       repair.episode === automationCloseEpisode(session.browserRecoveryDismissedAt, `turn:${pending.silenceSourceTurnId ?? pending.turnId}`))) {
+    const source = await goalReplySourceTurn(session.id, pending.silenceSourceTurnId ?? pending.turnId);
+    if (!source || !await loopReplyHasAuthority(session.id, id, pending.turnId)) return false;
+    const [latest] = await readRecentEvents(session.id, 1, { kinds: ['user_message', 'turn_start'], orderByOrigin: true });
+    const position = latest?.kind === 'user_message' ? latest.origin ?? latest.seq : latest?.seq ?? 0;
+    if (latest && ((pending.eventSeq > 0 && position > pending.eventSeq) ||
+        (latest.kind === 'turn_start' && latest.turnId !== source))) return false;
+  }
+  const final = await current();
+  const reply = goalPendingReplyFor(id);
+  return Boolean(final) && closePolicyCurrent(id, repair) && goalSwitchFor(id).mode === mode &&
+    (pending?.replyId === reply?.replyId && pending?.acceptedAt === reply?.acceptedAt) &&
+    providerHistoryBackoff(id) === null && !isChatBlocked(id) && !stopRequestedFor(id);
+}
+
 /**
  * Whether this repair may act on a chat the user closed. Automatic repairs wait for the page to
  * return. A Compact & resume the user pressed is that return: dropping it at handout left the
  * ticket to expire ten minutes later as "it took too long" (2026-09-30, live on 2.1.22).
  */
 function departureAllowsRepairFor(session: SessionSummary, reason: Repair['reason'], episode: string): boolean {
+  if (automationCloseRepair({ reason, episode })) {
+    const at = session.browserRecoveryDismissedAt;
+    return at !== undefined && automationCloseSources(session, true).some(source => episode === automationCloseEpisode(at, source));
+  }
   return departureAllowsRepair(session) || (reason === 'compaction' && episode.endsWith(':manual'));
 }
 
@@ -9782,6 +10353,9 @@ function giveBackShow(conversationId: string, shown: ChatShow): void {
  * (CodeRabbit on #2027). Worker chats and chats nobody automates are never brought forward.
  */
 function showUnclaimedChatOnce(conversationId: string, repair: Repair): boolean {
+  // The opted-in close already names one exact reopen. A separate reveal
+  // would bypass its source/claim fence and could create another tab.
+  if (automationCloseRepair(repair)) return false;
   const key = `${repair.sessionId}:${repair.episode}`;
   if (unclaimedChatShown.has(key) || !goalActiveFor(conversationId) || isChatBlocked(conversationId) ||
       stopRequestedFor(conversationId) || getConfig().ui.browserOnly === true ||
@@ -10048,6 +10622,13 @@ function noteRecoveryActivity(conversationId: string): void {
   stalledReloads.delete(conversationId);
   const held = repairsInFlight.get(conversationId);
   if (!held) return;
+  if (automationCloseRepair(held)) {
+    // A genuine return is enough to revoke an unspent permit. A committed
+    // reopen may still receive its receipt; do not confuse return with ACK.
+    if (held.state !== 'done' && !held.openAuthorized)
+      finishClosedTabRepair(conversationId, held, CLOSE_STATUS.present);
+    return;
+  }
   if (held.reason === 'unattributed' || held.reason === 'assistant-error') return;
   repairsInFlight.delete(conversationId);
 }
@@ -10085,7 +10666,8 @@ async function noteRecoveryObservations(
   if (recorded?.browserRecoveryDismissedAt !== undefined) {
     // Departure already consumed the old activity. A late page batch cannot
     // erase newer server-side work which arrived while its tab was closed.
-    if (repairsInFlight.get(conversationId)?.state !== 'done') repairsInFlight.delete(conversationId);
+    const held = repairsInFlight.get(conversationId);
+    if (held?.state !== 'done' && (!held || !automationCloseRepair(held))) repairsInFlight.delete(conversationId);
     return;
   }
   const ended = observations.findLast(item => item.kind === 'turn_end');
@@ -10976,7 +11558,10 @@ export { expediteCompactionPickup as expediteCompactionPickupForTests };
 function forgetGoalWatch(conversationId: string): void {
   // An input can be queued immediately before Off, before the next watch sweep sees it.
   // Retain the source tombstone even then; only a new source or expiry replaces it.
-  if (repairsInFlight.get(conversationId)?.reason === 'goal') repairsInFlight.delete(conversationId);
+  const repair = repairsInFlight.get(conversationId);
+  if (repair?.reason === 'goal') repairsInFlight.delete(conversationId);
+  else if (repair && automationCloseRepair(repair) && !repair.openAuthorized)
+    finishClosedTabRepair(conversationId, repair, CLOSE_STATUS.cancelled);
 }
 
 /**
@@ -11981,7 +12566,8 @@ async function takePendingRepairs(
   /** Whether this browser may claim what it is offered; only its offers count toward the no-page budget. */
   canClaim = true,
   /** The chosen built-in browser, which takes a repair over from a browser that is not chosen (#1960). */
-  chosen = false
+  chosen = false,
+  supportsOpenOnly = false
 ): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean }>> {
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
@@ -12005,6 +12591,23 @@ async function takePendingRepairs(
   for (const [conversationId, repair] of [...repairsInFlight]) {
     const session = await getSession(repair.sessionId);
     const superseded = await conversationWasSuperseded(conversationId);
+    if (automationCloseRepair(repair)) {
+      // A page returning before ACK may already be doing its ordinary pickup.
+      // A late receipt is evidence only; it must not create another send or
+      // retire that pickup. Never run the generic no-tab fallback for this lane.
+      if (repair.state === 'done') continue;
+      if (repairsInFlight.get(conversationId) !== repair) continue;
+      if (repair.closeClaimedAt !== undefined && performance.now() - repair.closeClaimedAt >= BROWSER_RECOVERY_COOLDOWN_MS) {
+        finishClosedTabRepair(conversationId, repair, CLOSE_STATUS.unconfirmed);
+        continue;
+      }
+      if (superseded || session?.conversationId !== conversationId ||
+          !departureAllowsRepairFor(session, repair.reason, repair.episode) || !closePolicyCurrent(conversationId, repair)) {
+        if (!repair.openAuthorized) finishClosedTabRepair(conversationId, repair, CLOSE_STATUS.cancelled);
+        continue;
+      }
+      continue;
+    }
     if (!isChatBlocked(conversationId) && !superseded && session?.conversationId === conversationId &&
         !(repair.reason !== 'compaction' && !session.activeTurnId && session.lastTurnOutcome === 'stopped') &&
         !stopRequestedFor(conversationId, session.activeTurnId)) {
@@ -12050,6 +12653,8 @@ async function takePendingRepairs(
     /** Raise the tab (or open the chat in front) before acting: a background tab is throttled. */
     focus: boolean;
     requiresClaim?: boolean;
+    /** An opted-in deliberate close authorizes opening only, never reloading a returned tab. */
+    openOnly?: boolean;
     /** A silence repair whose confirmation files an automatic Continue, so an error page may be kept. */
     continueFollows?: boolean;
   }> = [];
@@ -12057,6 +12662,8 @@ async function takePendingRepairs(
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
+    if (automationCloseRepair(repair) && (!supportsOpenOnly || !browser || repair.closeBrowser !== browser ||
+        getConfig().ui.browserOnly === true || chatHeldElsewhere(conversationId, browser))) continue;
     if (!(chosen && repair.reason !== 'stalled') && chatHeldElsewhere(conversationId, browser)) continue;
     // The chosen browser has no tab for a chat another browser holds, and with "browser only" it may
     // not open one: offered, it would skip the repair unclaimed and spend the no-page budget on a chat
@@ -12089,6 +12696,10 @@ async function takePendingRepairs(
       // its polls would use up the budget while the chosen page keeps asking (CodeRabbit on #1953).
       const askedRecently = repair.claimAskedAt !== undefined && now - repair.claimAskedAt < CLAIM_ASKED_FRESH_MS;
       repair.offers = (repair.offers ?? 1) + (canClaim && !askedRecently ? 1 : 0);
+      if (automationCloseRepair(repair) && repair.offers > UNCLAIMED_REPAIR_OFFERS) {
+        finishClosedTabRepair(conversationId, repair, CLOSE_STATUS.unconfirmed);
+        continue;
+      }
       if (repair.offers > UNCLAIMED_REPAIR_OFFERS && showUnclaimedChatOnce(conversationId, repair)) continue;
       if (repair.offers > UNCLAIMED_REPAIR_OFFERS) {
         // Nothing is listening. Say that, rather than go on offering into an empty room until
@@ -12122,7 +12733,9 @@ async function takePendingRepairs(
     } else {
       repair.state = 'handed';
       repair.token = randomBytes(9).toString('base64url');
-      if (!repair.awaitingStream) await updateRepairProgress(conversationId, repair, `Trying to reload chat to ${repairPurpose(repair).to}…`);
+      if (automationCloseRepair(repair)) {
+        await writeClosedTabProgress(conversationId, repair, CLOSE_STATUS.waiting);
+      } else if (!repair.awaitingStream) await updateRepairProgress(conversationId, repair, `Trying to reload chat to ${repairPurpose(repair).to}…`);
     }
     // A missed pre-action claim may retry the same offer. Once claimed, ambiguous
     // acknowledgement keeps custody and cannot authorize a second browser action.
@@ -12148,9 +12761,12 @@ async function takePendingRepairs(
         !stopRequestedFor(conversationId) && !heldByApproval)
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
+        if (automationCloseRepair(repair) && (!await automationCloseRepairCurrent(conversationId, repair) ||
+            repair.state !== 'handed' || repair.claimed || !closePolicyCurrent(conversationId, repair))) continue;
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
+          ...(automationCloseRepair(repair) ? { openOnly: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
       }
   }
@@ -12195,9 +12811,17 @@ function attributionRepairCurrent(repair: Repair, session: SessionSummary | null
  * this app is no longer waiting on - an older turn's, or one already re-queued - matches
  * nothing and closes nothing, which is the only safe reading of it.
  */
-async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null, temporaryChat = false): Promise<void> {
+async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null, req: http.IncomingMessage, temporaryChat = false): Promise<void> {
   for (const [conversationId, repair] of repairsInFlight) {
     if (repair.state === 'handed' && repair.token === token) {
+      if (automationCloseRepair(repair)) {
+        const browser = browserOf(req);
+        if (!browser || repair.closeBrowser !== browser || req.headers['x-extension-open-only'] !== '1' ||
+            staleCompanion(req) || (repair.claimed && repair.claimBrowser !== browser) ||
+            (action !== 'present' && (action !== 'reopened' || repair.openAuthorized !== true))) return;
+        finishClosedTabRepair(conversationId, repair, action === 'reopened' ? CLOSE_STATUS.reopened : CLOSE_STATUS.present);
+        return;
+      }
       if (!compactionRepairCurrent(conversationId, repair)) { repairsInFlight.delete(conversationId); return; }
       if (temporaryChat) logInfo(`bridge: ${conversationId}: Temporary Chat, not reloaded`);
       if (action === 'present') {
@@ -12379,10 +13003,21 @@ async function failRepairAttempt(
   action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null,
   why: string | null = null,
   changeDetail: string | null = null,
-  approval = false
+  approval = false,
+  req?: http.IncomingMessage
 ): Promise<void> {
   for (const [conversationId, repair] of repairsInFlight) {
     if (repair.state !== 'handed' || repair.token !== token) continue;
+    if (automationCloseRepair(repair)) {
+      if (!req || req.headers['x-extension-open-only'] !== '1' || staleCompanion(req) ||
+          !browserOf(req) || repair.closeBrowser !== browserOf(req) ||
+          (repair.claimed && repair.claimBrowser !== browserOf(req))) return;
+      // A reported failure (including an ambiguous API outcome) spends this
+      // departure before any async progress write can race another receipt.
+      finishClosedTabRepair(conversationId, repair, why === 'browser-closed' ? CLOSE_STATUS.browserClosed :
+        why === 'changed' ? CLOSE_STATUS.cancelled : CLOSE_STATUS.failed);
+      return;
+    }
     // ChatGPT recovered by itself and is answering: the page keeps the reload for after the answer
     // instead of ending it. Nothing failed, so it is neither a warning nor a "Reload failed" row.
     const streaming = why === 'streaming';
@@ -12395,7 +13030,7 @@ async function failRepairAttempt(
     } else if (streaming) {
       if (!repair.awaitingStream)
         logInfo(`bridge: ChatGPT is answering again in ${conversationId}; the ${repair.reason} repair waits until it finishes`);
-    } else if (why === 'changed' && changeDetail === 'navigating' && NAVIGATION_RETRIED.has(repair.reason)) {
+    } else if (why === 'changed' && changeDetail === 'navigating' && NAVIGATION_RETRIED.has(repair.reason) && !automationCloseRepair(repair)) {
       // A tab that is still loading (often the one a worker's wake just opened) is no failure: the
       // same repair tries again after the short cooldown below. As a warning it counted as a problem
       // in Activity, sixteen times in two days on the maintainer's Mac (2026-11-01).
@@ -12411,7 +13046,7 @@ async function failRepairAttempt(
       repair,
       heldByApproval ? APPROVAL_REPAIR_DEFERRED_TEXT : streaming
         ? repair.attribution ? 'Not reloaded: ChatGPT is answering.' : 'ChatGPT is answering again; recovery waits until it finishes.'
-        : `${action === 'reopened' ? 'Reopen' : action === 'resumed' ? 'Resume' : 'Reload'} failed while ${repairPurpose(repair).during}${repair.attribution ? '.' : '; will retry.'}`
+        : `${action === 'reopened' ? 'Reopen' : action === 'resumed' ? 'Resume' : 'Reload'} failed while ${repairPurpose(repair).during}${repair.attribution || automationCloseRepair(repair) ? '.' : '; will retry.'}`
     );
     if (repairsInFlight.get(conversationId) !== repair) return;
     if (repair.reason === 'assistant-error' && turnRepairSpent.get(conversationId)?.token === token)
@@ -12420,7 +13055,7 @@ async function failRepairAttempt(
       // Navigation is transient; keep the same repair episode and retry after the short navigation cooldown.
       repair.notBefore = Math.max(repair.notBefore, Date.now() + NAVIGATION_RECOVERY_COOLDOWN_MS);
     }
-    if (repair.reason === 'unattributed' && !heldByApproval) repair.state = 'done';
+    if ((repair.reason === 'unattributed' && !heldByApproval) || automationCloseRepair(repair)) repair.state = 'done';
     else {
       repair.state = 'queued';
       repair.claimed = false;
@@ -12494,6 +13129,8 @@ function clearUnattributedIncident(): void {
   unattributedTimer = null;
   unattributedIncidents.clear();
   repairsInFlight.clear();
+  // An ordinary bridge stop/restart is not an app restart and cannot refund
+  // its consumed permits or erase the status of a completed browser operation.
   lastBrowserRecoveryAt.clear();
   turnRepairSpent.clear();
   stalledReloads.clear();
@@ -12701,6 +13338,11 @@ function revivalDeadlineAt(command: Command): number {
 }
 
 function commandDeadlineDelay(command: Command, now = Date.now()): number {
+  if (command.modelRecovery) {
+    const destination = command.spec.type === 'resume' ? continuationByToken(command.spec.token)?.destinationSend : null;
+    if (destination ? sendUnattempted(destination) : command.progress?.step !== 'sending')
+      return command.modelRecovery.expiresAt - now;
+  }
   if (command.spec.type === 'stop') return command.createdAt + STOP_COMMAND_TIMEOUT_MS - now;
   if (command.spec.type === 'revive') return revivalDeadlineAt(command) - now;
   if (command.spec.type === 'resume' && continuationByToken(command.spec.token)?.automatic) {
@@ -12991,6 +13633,9 @@ function revivalFor(agent: string, runId: string): WorkerRevival | null {
  * ChatGPT's box held. Only the exact worker of that run counts; anything else chooses nothing.
  */
 function commandModelSelection(command: Command): { model: string | null; reasoningEffort: ReasoningEffort | null } | null {
+  if (command.modelRecovery) return { model: command.modelRecovery.model, reasoningEffort: 'high' };
+  if (command.modelRecoverySource?.owner === command.owner)
+    return { model: command.modelRecoverySource.model, reasoningEffort: command.modelRecoverySource.reasoningEffort };
   const spec = command.spec;
   if (spec.type === 'resume') return resumeModelSelection(continuationByToken(spec.token)?.requestedModel, spec.token);
   if (spec.type !== 'revive') return null;
@@ -13003,7 +13648,8 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
   const spec = command.spec;
   // Only what this ChatGPT account offers: a Free plan has no picker to confirm a model with (#1766).
   const selection = commandModelSelection(command);
-  const expiresAt = Date.now() + Math.max(1, commandDeadlineDelay(command));
+  const now = Date.now();
+  const expiresAt = now + Math.max(1, commandDeadlineDelay(command, now));
   if (spec.type === 'stop') return { id: command.id, expiresAt, kind: 'stop-turn', type: 'stop', text: '', agent: null, model: null, reasoningEffort: null, conversationId: spec.conversationId, turnId: spec.turnId, ...(spec.userMessageId ? { userMessageId: spec.userMessageId } : {}), ...(spec.held ? { held: true } : {}) };
   // A resume's claim is persisted by /commands/redeem before this renderer is called. A
   // command shown to app/UI code without a browser document still carries no brief at all.
@@ -13024,6 +13670,7 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
     agent: spec.type === 'resume' ? null : spec.agent,
     model: spec.type === 'worker' ? spec.model : selection?.model ?? null,
     reasoningEffort: spec.type === 'worker' ? spec.reasoningEffort : selection?.reasoningEffort ?? null,
+    ...(command.modelRecovery ? { modelRecoveryUsed: true as const } : {}),
     // The fence the page enforces before it types. Only a revival has one: the other two
     // kinds open a chat that does not exist yet, so there is nothing to compare against.
     conversationId: spec.type === 'revive' ? spec.conversationId : null
@@ -13043,13 +13690,20 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       if (!commands.includes(command) || command.spec.type !== 'resume') return false;
       const entry = continuationByToken(command.spec.token);
       if (!entry?.automatic || entry.state === 'committing' || entry.state === 'committed') return false;
-      if (entry.destinationSend.state === 'not-attempted')
-        await releaseContinuationDestinationSendNow(command.spec.token, command.id);
+      if (entry.destinationSend.state === 'not-attempted' ||
+          (command.modelRecovery && sendUnattempted(entry.destinationSend))) {
+        if (command.modelRecovery) {
+          if (!await abortContinuationNow(command.spec.token, why) &&
+              continuationByToken(command.spec.token)?.state !== 'aborted') return false;
+        } else await releaseContinuationDestinationSendNow(command.spec.token, command.id);
+      }
       await writeDurableNow(COMMANDS_STATE, commandSnapshot({ removeCommandId: command.id }));
       if (command.timer) clearTimeout(command.timer);
       command.timer = null;
       commands = commands.filter(candidate => candidate !== command);
-      logWarn(`bridge: released ${specKey(command.spec)} browser attempt without closing its ticket — ${why}`);
+      logWarn(command.modelRecovery
+        ? `bridge: retired ${specKey(command.spec)} browser attempt — clean-address model recovery exhausted; ${why}`
+        : `bridge: released ${specKey(command.spec)} browser attempt without closing its ticket — ${why}`);
       changed();
       return true;
     }).then(retired => {
@@ -13090,7 +13744,7 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
   // chat, so it goes back to sleeping with its inbox intact and its slot released, and the
   // prime is told the message it sent is still waiting to be delivered.
   if (command.spec.type === 'revive') failWorkerRevival(command.spec.agent, why, command.spec.runId);
-  logWarn(`bridge: gave up on ${specKey(command.spec)} — ${why}`);
+  logWarn(`bridge: gave up on ${specKey(command.spec)} — ${command.modelRecovery ? 'clean-address model recovery exhausted; ' : ''}${why}`);
   // A Stop the person asked for that the app gives up on must still end its turn when nothing else can (#2284).
   if (command.spec.type === 'stop' && command.spec.rotation !== true) void endTurnOfGivenUpStop(command.spec);
   changed();
@@ -13341,6 +13995,8 @@ interface CommandRestorePlan {
   }>;
   /** Resume tokens discovered in the durable command file, published only with the plan. */
   resumeTokens: Array<{ sessionId: string; token: string }>;
+  /** Damaged spent custody must retire its unsent WAL before command pruning. */
+  invalidRecoveryResumes: string[];
   /** Number of durable commands newly reconstructed rather than retained from this process. */
   restored: number;
 }
@@ -13520,6 +14176,7 @@ function planCommandRestore(
     { raw: Partial<DurableCommandRecord>; spec: CommandSpec; createdAt: number }
   >();
   let restored = 0;
+  const invalidRecoveryResumes: string[] = [];
 
   for (const raw of saved.commands as Array<Partial<DurableCommandRecord>>) {
     const specRaw = raw.spec as Partial<CommandSpec> | undefined;
@@ -13549,6 +14206,7 @@ function planCommandRestore(
       : now - createdAt > COMMAND_TTL_MS;
     if (stale) {
       if (spec.type === 'revive') expiredRevivals.push({ id: raw.id!, spec });
+      if (spec.type === 'resume' && raw.modelRecovery !== undefined) invalidRecoveryResumes.push(spec.token);
       continue;
     }
 
@@ -13560,6 +14218,10 @@ function planCommandRestore(
     let claimedAt = leased && typeof raw.claimedAt === 'number' && Number.isFinite(raw.claimedAt) ? raw.claimedAt : null;
     if (leased && claimedAt === null) claimedAt = now;
     if (claimedAt !== null && claimedAt > now + COMMAND_DEADLINE_MS) claimedAt = now;
+    if (raw.modelRecovery !== undefined && (!leased || !validModelRecovery(raw.modelRecovery))) {
+      if (spec.type === 'resume') invalidRecoveryResumes.push(spec.token);
+      continue;
+    }
     plannedCommands.push({
       id: raw.id!,
       spec,
@@ -13567,7 +14229,8 @@ function planCommandRestore(
       claimedAt,
         timer: null,
       lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
-      owner: leased && typeof raw.owner === 'string' ? raw.owner.slice(0, 64) : null
+      owner: leased && typeof raw.owner === 'string' ? raw.owner.slice(0, 64) : null,
+      ...(raw.modelRecovery ? { modelRecovery: raw.modelRecovery } : {})
     });
     restored += 1;
   }
@@ -13590,6 +14253,7 @@ function planCommandRestore(
     receipts: plannedReceipts.slice(-MAX_COMMAND_RECEIPTS),
     expiredRevivals,
     resumeTokens,
+    invalidRecoveryResumes,
     restored
   };
 }
@@ -13613,6 +14277,20 @@ export async function restoreCommands(): Promise<void> {
   const now = Date.now();
   const plan = planCommandRestore(saved, now);
   if (!plan) return;
+
+  // Skipping a damaged command alone leaves a claimed, unattempted continuation.
+  // Its ordinary pickup would recreate a command without the spent-recovery fence.
+  // Retire that WAL first; a failed write keeps the old command on disk for retry.
+  // A dispatched destination remains ambiguous and must keep its existing fence.
+  for (const token of plan.invalidRecoveryResumes) {
+    const entry = continuationByToken(token);
+    if (entry && sendUnattempted(entry.destinationSend) &&
+        entry.state !== 'committing' && entry.state !== 'committed' && entry.state !== 'aborted') {
+      if (!await abortContinuationNow(token, 'Model recovery exhausted; the destination lost its unsent brief') &&
+          continuationByToken(token)?.state !== 'aborted')
+        throw new Error('could not durably retire invalid model recovery; bridge startup must retry before pruning it');
+    }
+  }
 
   if (plan.expiredRevivals.length > 0) {
     let brokerRelevant = false;
@@ -13721,6 +14399,10 @@ export function resetBridgeForTests(): void {
   bridgeShutdownRequested = false;
   bridgeError = null;
   clearUnattributedIncident();
+  closedTabOpenedAt.clear();
+  closeStatuses.clear();
+  loggedCloseStatuses.clear();
+  closedTabInitialHoldUntil = Number.NEGATIVE_INFINITY;
   providerHistoryBackoffUntil.clear();
   pageNotesLogged.clear();
   claimRefusalsLogged.clear();

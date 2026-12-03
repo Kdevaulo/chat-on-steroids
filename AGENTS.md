@@ -493,10 +493,12 @@ final; the browser's `/activity` stream carries `endsActivity: true` on the dura
 Neither a sleeping broker slot nor a completed tool row authorizes a wake while ChatGPT is
 generating, waiting for approval or still executing work. The browser emits the existing
 `turn_end` without a synthetic assistant message and keeps the existing pre-redeem flush.
-While model discovery is pending, its retained catalog is display data, not a fresh denial:
+While model discovery is pending or a refresh fails with a retained nonempty catalog, its
+retained catalog is display data, not a fresh denial:
 `resume-model.ts` carries the requested model/effort to native confirmation unchanged, even when
-the old list lacks that model or effort. Completed discovery retains the existing availability
-fallback, including no readable picker; no extra discovery or Send is started by this resolver.
+the old list lacks that model or effort. A successful observation restores availability fallback;
+an unavailable catalog with no choices keeps the existing no-picker fallback. No extra discovery
+or Send is started by this resolver.
 Unlike a new worker, a wake whose model the picker cannot confirm is still typed: the page reports
 step `model-unconfirmed` and the bridge logs which model it could not confirm. A Compact & Resume does the
 same (2026-11-01: an abandoned resume stopped its chat for good); its new chat then tries the model once more
@@ -506,6 +508,16 @@ A bootstrap's model choice that ChatGPT takes back as the picker closes (receipt
 (receipt `attempt` 1 and 2), only for that outcome, and the picker read after the second close is still the only
 proof. Only a readable picker showing a different choice than the one selected counts: an unreadable, unavailable,
 mid-selection or unclosed picker, and a native reasoning control that disagrees with a picker that held, are not retried. Input sends keep one attempt.
+For explicit GPT-6 High bootstrap requests, a confirmed different effort is not High. A wake or
+resume falls back only if the picker actually reports the requested pair not offered, not if its
+selection cannot be read or is taken back. A fresh non-Project worker or replacement chat with
+two readable close take-backs can spend one additional document initialization before any Send.
+The original URL parameters remain on ordinary opens (#1086). Recovery removes model and effort
+parameters, retains the existing command correlation marker and hard-reloads that same empty
+tab once. It does not navigate a live conversation, a Project or a tab holding a person's draft.
+Both the initial and recovered explicit High proof must name the exact execution pair, not the
+requested alias. Recheck without opening or changing the picker after composer acquisition and
+after mention settlement at the native click boundary. A refused proof never dispatches a click.
 An effort-only request (no model) keeps ChatGPT's current model: `selectModelSettings` rounds the
 effort within that model only and never moves to another model offering the effort; with the current
 model unreadable it confirms nothing.
@@ -3307,6 +3319,26 @@ the existing wake/resume continuation policy. Older apps ignore the unknown tele
 extensions keep the existing coarse progress. Captions, conversation content, React props and
 credentials are excluded. The diagnostic snapshot is not restart or Send authority.
 
+The separate `model_recovery` message is an explicit pre-Send authorization, not telemetry.
+The service worker checks the exact registered document and marked fresh home, stores a
+random one-use nonce in browser-session storage keyed by tab, and calls
+`POST /commands/model-recovery`. The bridge validates the source document/browser, the frozen
+requested pair, the second final readable take-back and the pre-insert step; it durably retires
+that owner before granting permission. Optional `modelRecovery` in the existing v4 command
+record carries that one permit and the original absolute deadline. A clean replacement document
+redeems with `modelRecoveryNonce` from the same tab; the marker in the URL is still only
+correlation. The transferred command says `modelRecoveryUsed: true`; neither that document nor
+the old one can authorize another reset. Lost replies fail closed. Cancellation and adoption
+serialize through existing command custody; a durable cancelled permit cannot redeem again.
+On restore, a malformed or stale recovery record for a resume retires its still-unsent continuation
+durably before the command is pruned, so the ordinary pickup cannot create a fresh budget.
+A refused continuation write blocks restoration and leaves the old command for retry.
+An already-dispatched destination keeps its ambiguous-Send fence; corruption does not prove
+that nothing was sent. Legacy records without the recovery field keep their existing behavior.
+Older bridges decline the new route; older documents without a nonce cannot adopt the permit.
+No new store is needed in the app. No additional ChatGPT prompt, discovery or Send is authorized.
+Browser-session storage is not assumed to survive a whole browser shutdown.
+
 The ordinary-composer preference is a separate optional pair, `ui.defaultChatModel` and
 `ui.defaultChatReasoning`. `chat-models.ts` applies it only while the selected composer is the
 fresh New Chat scope with no per-conversation selection. Once a conversation or accepted opening
@@ -3911,6 +3943,33 @@ and confirmed repair receipts. Exact running or newly started MCP work remains v
 its normal activity deadline, but cannot wake workers, clear departure or grant browser recovery.
 All automatic error/no-tab/stalled/attribution, silence, Goal/queue and compaction pickups remain
 suspended until a real page return. This is local departure, not a fabricated provider turn end.
+The optional, default-off per-conversation `GoalSwitchRow.keepRunningWhenTabClosed` preference allows one exact missing-tab
+open for explicitly enabled per-chat Goal/Loop with a current turn or owed reply. It does not
+authorize a reload or clear dismissal. Only a companion advertising `x-extension-open-only: 1`
+on its own requests receives this special `openOnly` repair. Its claim reserves browser custody;
+`POST /repairs/open` with the same token and browser identity revalidates the accepted switch,
+session, source and recovery policy, and spends the opening permission once. No older companion
+receives this repair, and no ordinary repair falls back from a refused open-only authorization.
+The browser that reported the deliberate close owns its handout; missing or other browser ids
+cannot claim, open or acknowledge it. The existing three-minute cooldown is charged when the
+open permit is committed, even if the browser call fails or its receipt is lost. This bounds
+one stable session to at most 20 reopen authorizations per rolling hour. The monotonic
+cooldown carries through a chat transfer or bridge stop/start; a new app process starts
+with a conservative full three-minute hold, so restarting cannot refund a prior permit.
+Closing again during that interval waits for a manual page return, not a delayed automatic open.
+Only an already-running browser can collect the repair. Never cold-start the browser for this
+opt-in. The companion checks for a normal window where the window API is available before the
+open permit. A closed/disconnected browser waits for the person to open it. Accepted preferences
+are stored in the existing GoalSwitchRow, strict true only; global master Off removes its mode
+override but keeps the saved preference (never authority to reopen on its own). Removal revokes
+the preference before deleting the session. The app exposes the per-chat preference and the
+last recovery decision through session controls; statuses and log lines use the same message.
+The successful final authorization is the linearization point of the open operation, not a
+permission to send. A subsequent Off/Stop may race the browser API response: it revokes future
+automation and discards the old repair receipt, but cannot undo a committed open across processes.
+Never close a returned tab as compensation: it may already contain user work. An ambiguous
+authorization response is not retried; a newly observed page return and departure are required
+for another open. No delivery or Goal activation is authorized by an open receipt.
 MCP results, broker reports, generic session reattachment and old page reads cannot clear the
 departure marker. A newer native page poll can; Compact & Resume clears it only when committing
 the successor frontend. The session queue rechecks the expected conversation so closing source A
@@ -4335,6 +4394,9 @@ stays null and is never reconstructed from a later change in A.
 An expired automatic browser command durably releases only its own unattempted destination
 claim before command retirement. Redeem, destination checkpoints and retirement serialize
 through command custody; checkpoints also prove the exact document owner and WAL claimant.
+An exhausted explicit High recovery instead aborts an unattempted continuation durably,
+preserving the original session and stored brief. If the page proves its recovered brief
+was lost before Send it aborts rather than offering the brief to another fresh document.
 Attempted/ambiguous sends retain their fence. A committing transaction or failed durable
 retirement grants no immediate delivery retry. A loading destination can checkpoint only on
 its owned URL; a foreign pending route remains ineligible.

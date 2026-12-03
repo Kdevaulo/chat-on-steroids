@@ -292,7 +292,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; openOnly?: boolean } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -302,6 +302,7 @@ function request(
   // only produce confusing downstream failures.
   headers['x-extension-version'] = options.extensionVersion ?? APP_VERSION;
   headers['x-extension-protocol'] = String(options.protocol ?? BRIDGE_PROTOCOL);
+  if (options.openOnly !== false) headers['x-extension-open-only'] = '1';
   if (options.extensionBuild) headers['x-extension-build'] = options.extensionBuild;
   if (options.browser) headers['x-extension-browser'] = options.browser;
   if (options.host) headers['x-extension-host'] = options.host;
@@ -2073,6 +2074,32 @@ describe('observations', () => {
     await pair();
     const reply = await request('POST', route, { raw: JSON.stringify({ a: 'x'.repeat(3 * 1024 * 1024) }) });
     expect(reply.status, route).toBe(413);
+  });
+
+  it('bounds an oversized foreign catalog report before refusing its ownership and never consumes its nonce', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    await pair();
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const nonce = catalog.pendingChatModelRequest()!.nonce;
+      const foreign = { host: 'browser', browser: 'c'.repeat(32) };
+      const chosen = { host: 'browser', browser: 'f'.repeat(32), engine: 'gecko' };
+      const oversized = await request('POST', '/models', { ...foreign, raw: JSON.stringify({ nonce, a: 'x'.repeat(3 * 1024 * 1024) }) });
+      expect(oversized.status).toBe(413);
+      expect(oversized.body.error).toBe('body_too_large');
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
+      const payload = { nonce, models: [{ id: 'gpt-6-thinking', label: 'GPT-6 Thinking', efforts: ['high'] }] };
+      expect((await request('POST', '/models', { ...foreign, body: payload })).status).toBe(409);
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
+      expect((await request('POST', '/models', { ...chosen, body: payload })).status).toBe(200);
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+    } finally {
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
   });
 
   // Found by fuzzing the Linux app's authenticated routes: a body that is not valid JSON, or is the JSON value `null`,
@@ -9204,6 +9231,226 @@ describe('delivering a bootstrap', () => {
     expect(opened[0]).not.toContain('model=');
   });
 
+  it.each(['ordinary', 'restart', 'concurrent', 'already-inserting', 'late-model-step', 'foreign-step', 'wrong-browser', 'wrong-choice', 'foreign-ack', 'foreign-redeem', 'prepare-expired', 'cancelled', 'cancel-race'] as const)(
+    'hands a repeated GPT-6 High take-back to one clean-address document (%s)', async scenario => {
+      await pair();
+      spawn({ workers: [{ task: 'recover one exact start', model: 'gpt-6', reasoning_effort: 'high' }],
+        caller: { conversationId: PRIME_CHAT } });
+      await waitForOpened(1);
+      const id = pendingCommands()[0]!.id, browser = 'a'.repeat(32), nonce = 'b'.repeat(32);
+      const read = (client: string, credentials: string | null = nonce, owner = browser) =>
+        request('POST', '/commands/redeem', { browser: owner, body: { id, client, ...(credentials ? { modelRecoveryNonce: credentials } : {}) } });
+      const initial = await read('old-doc', null);
+      expect(initial.status).toBe(200);
+      expect(initial.body.command).toMatchObject({ model: 'gpt-6', reasoningEffort: 'high' });
+      await request('POST', '/commands/step', { browser, body: { id, client: 'old-doc',
+        step: scenario === 'already-inserting' || scenario === 'late-model-step' || scenario === 'foreign-step' ? 'inserting' : 'model' } });
+      if (scenario === 'late-model-step' || scenario === 'foreign-step')
+        await request('POST', '/commands/step', { browser: scenario === 'foreign-step' ? 'c'.repeat(32) : browser,
+          body: { id, client: 'old-doc', step: 'model' } });
+      const high = { model: 'gpt-6-thinking', effort: 'high' }, instant = { model: 'gpt-6', effort: 'none' };
+      const diagnostic = { attempt: 2, phase: 'close', outcome: 'failed', failure: 'changed', failedPhase: 'close', failedVersion: null,
+        requested: { model: 'gpt-6', effort: 'high' }, resolved: high, before: instant, selected: high,
+        after: scenario === 'wrong-choice' ? high : instant, targetVersion: null, observedVersion: 'latest', restore: 'not-needed',
+        closed: true, offered: [{ ...high, available: true }], offeredTruncated: false, elapsedMs: 400, visibility: 'visible' };
+      const prepare = (n = nonce, client = 'old-doc', owner = browser) =>
+        request('POST', '/commands/model-recovery', { browser: owner, body: { id, client, nonce: n, diagnostic } });
+      if (scenario === 'already-inserting' || scenario === 'late-model-step' || scenario === 'foreign-step' || scenario === 'wrong-choice') {
+        expect((await prepare()).body.allowed).toBe(false);
+        expect((await read('foreign-doc')).status).toBe(409);
+        return;
+      }
+      if (scenario === 'wrong-browser') {
+        expect((await prepare(nonce, 'foreign-doc', 'c'.repeat(32))).body.allowed).toBe(false);
+      }
+      if (scenario === 'foreign-redeem') {
+        expect((await read('old-doc', null, 'c'.repeat(32))).status).toBe(409);
+      }
+      if (scenario === 'foreign-ack') {
+        const rejected = await request('POST', '/commands/ack', { browser: 'c'.repeat(32), body: {
+          id, client: 'old-doc', status: 'failed', error: 'foreign browser' } });
+        expect(rejected.status).toBe(409);
+      }
+      if (scenario === 'prepare-expired') {
+        const durable = await import('../src/main/durable.js');
+        const original = durable.writeDurableNow;
+        const clock = vi.spyOn(Date, 'now');
+        const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+          await original(name, value);
+          if (name === 'bridge-commands' && (value as any)?.commands?.some((row: any) => row.modelRecovery?.nonce === nonce))
+            clock.mockReturnValue(initial.body.command.expiresAt + 1);
+        });
+        try {
+          const prepared = await prepare();
+          expect(prepared.body.allowed).toBe(false);
+        } finally { write.mockRestore(); clock.mockRestore(); }
+        // Even if the clock subsequently moves back, the refused permit is spent.
+        expect((await read('new-doc')).status).not.toBe(200);
+        expect(opened).toHaveLength(1);
+        return;
+      }
+      if (scenario === 'concurrent') {
+        const results = await Promise.all([prepare(), prepare('d'.repeat(32))]);
+        expect(results.filter(result => result.body.allowed)).toHaveLength(1);
+        if (!results[0]!.body.allowed) {
+          expect((await read('new-doc', 'd'.repeat(32))).status).toBe(200);
+          expect((await read('foreign-doc', nonce)).status).toBe(409);
+          return;
+        }
+      } else expect((await prepare()).body.allowed).toBe(true);
+      expect((await read('old-doc', null)).status).toBe(409);
+      expect((await read('foreign-doc', null)).status).toBe(409);
+      expect((await read('foreign-doc', nonce, 'c'.repeat(32))).status).toBe(409);
+      expect((await prepare()).body.allowed).toBe(false);
+      const cancel = () => request('POST', '/commands/ack', { browser, body: {
+        id, client: 'old-doc', status: 'failed', error: 'model recovery cancelled', detail: 'model-recovery-cancelled'
+      } });
+      if (scenario === 'cancelled') {
+        expect((await cancel()).status).toBe(200);
+        expect((await read('new-doc')).status).not.toBe(200);
+        return;
+      }
+      if (scenario === 'cancel-race') {
+        const [cancelled, adopted] = await Promise.all([cancel(), read('new-doc')]);
+        expect([cancelled, adopted].filter(result => result.status === 200)).toHaveLength(1);
+        return;
+      }
+      if (scenario === 'restart') {
+        await flushDurable();
+        resetBridgeForTests();
+        await restoreCommands();
+      }
+      const recovered = await read('new-doc');
+      expect(recovered.status).toBe(200);
+      expect(recovered.body.command).toMatchObject({ model: 'gpt-6', reasoningEffort: 'high', modelRecoveryUsed: true });
+      expect(recovered.body.command.expiresAt).toBeLessThanOrEqual(initial.body.command.expiresAt);
+      expect((await read('new-doc', null)).body.command?.modelRecoveryUsed).toBe(true);
+      expect((await read('copy-doc')).status).toBe(409);
+      expect((await prepare(nonce, 'new-doc')).body.allowed).toBe(false);
+      expect(opened).toHaveLength(1);
+    });
+
+  it.each(['commit', 'refuse', 'lost', 'expired-dispatch', 'attempted-source', 'foreign-checkpoint', 'damaged-restart', 'damaged-write-fault', 'damaged-dispatched', 'damaged-stale'] as const)('keeps the original resume brief and High through one clean-address document (%s)', async outcome => {
+    await pair();
+    const index = ['commit', 'refuse', 'lost', 'expired-dispatch', 'attempted-source', 'foreign-checkpoint', 'damaged-restart', 'damaged-write-fault', 'damaged-dispatched', 'damaged-stale'].indexOf(outcome);
+    const from = `9191919${index}-1111-4222-8333-444444444444`;
+    const to = `9191919${index}-1111-4222-8333-555555555555`;
+    const source = await request('POST', '/events', { body: { conversationId: from, events: [
+      { kind: 'user_message', time: Date.now(), text: 'original task', messageId: 'model-recover-source' },
+      { kind: 'model_selection', time: Date.now(), model: 'gpt-6-thinking', reasoningEffort: 'high' }
+    ] } });
+    const sessionId = source.body.sessionId;
+    const token = await readyContinuation(sessionId, 'KEEP THIS BRIEF', from);
+    const command = queueResume(sessionId, token)!;
+    await waitForOpened(1);
+    const id = command.id, browser = 'a'.repeat(32), nonce = 'b'.repeat(32);
+    const read = (client: string, recovery = false) => request('POST', '/commands/redeem', { browser, body: {
+      id, client, ...(recovery ? { modelRecoveryNonce: nonce } : {})
+    } });
+    const first = await read('old-resume');
+    expect(first.status).toBe(200);
+    expect(first.body.command).toMatchObject({ model: 'gpt-6-thinking', reasoningEffort: 'high' });
+    expect(first.body.command.text).toContain('KEEP THIS BRIEF');
+    await request('POST', '/commands/step', { browser, body: { id, client: 'old-resume', step: 'model' } });
+    const high = { model: 'gpt-6-thinking', effort: 'high' }, medium = { model: 'gpt-6-thinking', effort: 'medium' };
+    const diagnostic = { attempt: 2, phase: 'close', outcome: 'failed', failure: 'changed', failedPhase: 'close', failedVersion: null,
+      requested: high, resolved: high, before: medium, selected: high, after: medium, targetVersion: null, observedVersion: 'latest',
+      restore: 'not-needed', closed: true, offered: [{ ...high, available: true }], offeredTruncated: false, elapsedMs: 400, visibility: 'visible' };
+    const checkpoint = (client: string, flag: string, owner = browser) => request('POST', '/compact', { browser: owner, body: {
+      token, commandId: id, client, [flag]: true
+    } });
+    if (outcome === 'foreign-checkpoint')
+      expect((await checkpoint('old-resume', 'destinationAttempt', 'c'.repeat(32))).status).toBe(409);
+    if (outcome === 'attempted-source')
+      expect((await checkpoint('old-resume', 'destinationAttempt')).body.allowed).toBe(true);
+    const prepared = await request('POST', '/commands/model-recovery', { browser, body: { id, client: 'old-resume', nonce, diagnostic } });
+    if (outcome === 'attempted-source') {
+      expect(prepared.body.allowed).toBe(false);
+      expect((await read('new-resume', true)).body.command?.modelRecoveryUsed).not.toBe(true);
+      expect((await getSession(sessionId))?.conversationId).toBe(from);
+      return;
+    }
+    expect(prepared.body.allowed).toBe(true);
+    if (outcome.startsWith('damaged-')) {
+      if (outcome === 'damaged-dispatched') {
+        expect((await read('new-resume', true)).status).toBe(200);
+        expect((await checkpoint('new-resume', 'destinationAttempt')).body.allowed).toBe(true);
+        expect((await checkpoint('new-resume', 'destinationDispatch')).body.armed).toBe(true);
+      }
+      await flushDurable();
+      const saved = await readDurable<any>('bridge-commands');
+      saved.commands.find((row: any) => row.id === id).modelRecovery.nonce = 'damaged';
+      if (outcome === 'damaged-stale')
+        saved.commands.find((row: any) => row.id === id).createdAt = Date.now() - 31 * 60_000;
+      const continuations = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+      resetBridgeForTests();
+      await restoreContinuations(continuations);
+      await writeDurableNow('bridge-commands', saved);
+      if (outcome === 'damaged-write-fault') {
+        const durable = await import('../src/main/durable.js');
+        const write = durable.writeDurableNow;
+        const failing = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+          if (name === CONTINUATIONS_STATE) throw new Error('test: continuation write refused');
+          await write(name, value);
+        });
+        try {
+          await expect(restoreCommands()).rejects.toThrow('test: continuation write refused');
+          expect((await readDurable<any>('bridge-commands')).commands).toContainEqual(expect.objectContaining({ id }));
+          expect(continuationByToken(token)?.state).toBe('claimed');
+        } finally { failing.mockRestore(); }
+      }
+      await restoreCommands();
+      setBrowserOpener(async url => { opened.push(url); });
+      expediteCompactionPickupForTests(from);
+      await sweepStaleSwarm();
+      expect(pendingCommands()).toHaveLength(0);
+      expect(continuationByToken(token)?.state).toBe(outcome === 'damaged-dispatched' ? 'claimed' : 'aborted');
+      if (outcome === 'damaged-dispatched')
+        expect(continuationByToken(token)?.destinationSend.state).toBe('dispatched-unresolved');
+      expect((await getSession(sessionId))?.conversationId).toBe(from);
+      return;
+    }
+    expect((await checkpoint('old-resume', 'destinationAttempt')).status).toBe(409);
+    const second = await read('new-resume', true);
+    expect(second.status).toBe(200);
+    expect(second.body.command).toMatchObject({ model: 'gpt-6-thinking', reasoningEffort: 'high', modelRecoveryUsed: true });
+    expect(second.body.command.text).toBe(first.body.command.text);
+    expect((await checkpoint('old-resume', 'destinationDispatch')).status).toBe(409);
+    if (outcome === 'expired-dispatch') {
+      expect((await checkpoint('new-resume', 'destinationAttempt')).body.allowed).toBe(true);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(second.body.command.expiresAt + 1);
+      try {
+        expect((await checkpoint('new-resume', 'destinationDispatch')).status).toBe(409);
+        expect(continuationByToken(token)?.destinationSend.state).not.toBe('dispatched-unresolved');
+      } finally { clock.mockRestore(); }
+      expect((await request('POST', '/commands/ack', { browser, body: {
+        id, client: 'new-resume', status: 'failed', error: 'The recovery deadline expired' } })).status).toBe(200);
+    } else if (outcome === 'lost') {
+      expect((await checkpoint('new-resume', 'destinationAttempt')).body.allowed).toBe(true);
+      expect((await checkpoint('new-resume', 'destinationDispatch')).body.armed).toBe(true);
+      expect((await checkpoint('new-resume', 'destinationLost')).body.released).toBe(true);
+    } else {
+      const ack = outcome === 'commit' ? { status: 'sent', conversationId: to } : { status: 'failed', error: 'High was not confirmed' };
+      if (outcome === 'commit') {
+        expect((await checkpoint('new-resume', 'destinationAttempt')).body.allowed).toBe(true);
+        expect((await checkpoint('new-resume', 'destinationDispatch')).body.armed).toBe(true);
+      }
+      const logger = await import('../src/main/logger.js');
+      const warn = vi.spyOn(logger, 'logWarn');
+      try {
+        const result = await request('POST', '/commands/ack', { browser, body: { id, client: 'new-resume', ...ack } });
+        expect(result.status).toBe(200);
+        expect(result.body.committed).toBe(outcome === 'commit');
+        const repeated = await request('POST', '/commands/ack', { browser, body: { id, client: 'new-resume', ...ack } });
+        expect(repeated.status).toBe(200);
+        expect(warn.mock.calls.filter(([message]) => message.includes('clean-address model recovery exhausted'))).toHaveLength(outcome === 'commit' ? 0 : 1);
+      } finally { warn.mockRestore(); }
+    }
+    expect((await getSession(sessionId))?.conversationId).toBe(outcome === 'commit' ? to : from);
+    expect(opened).toHaveLength(1);
+    expect(pendingCommands()).toHaveLength(0);
+  });
+
   it('keeps a dropped worker transport durable until the failed broker state is durable', async () => {
     await pair();
     spawn({ workers: [{ task: 'overflow crash-order worker' }], caller: { conversationId: PRIME_CHAT } });
@@ -10176,6 +10423,244 @@ describe('a worker chat that never opens', () => {
     } finally {
       setShippedExtensionBuildForTest();
       const closed = once(socket, 'close'); socket.close(); await closed;
+    }
+  });
+
+  it('refuses an in-flight catalog report when the chosen browser changes during its body read', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    await pair();
+    let client: http.ClientRequest | undefined;
+    let response: Promise<number> | undefined;
+    const on = http.IncomingMessage.prototype.on;
+    let entered!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const probe = vi.spyOn(http.IncomingMessage.prototype, 'on').mockImplementation(function (
+      this: http.IncomingMessage, event: string | symbol, listener: (...args: any[]) => void
+    ) {
+      const result = on.call(this, event, listener);
+      if (this.url === '/models' && event === 'data') entered();
+      return result;
+    });
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const nonce = catalog.pendingChatModelRequest()!.nonce;
+      const observation = { nonce, models: [{ id: 'gpt-6-thinking', label: 'GPT-6 Thinking', efforts: ['high'] }] };
+      const payload = Buffer.from(JSON.stringify(observation));
+      response = new Promise<number>((resolve, reject) => {
+        client = http.request(`${base}/models`, { method: 'POST', headers: {
+          origin: EXTENSION_ORIGIN, authorization: `Bearer ${token}`,
+          'content-type': 'application/json', 'content-length': String(payload.length),
+          'x-extension-host': 'browser', 'x-extension-browser': 'c'.repeat(32),
+          'x-extension-version': APP_VERSION, 'x-extension-protocol': String(BRIDGE_PROTOCOL)
+        } }, res => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)); });
+        client.on('error', reject);
+        client.write(payload.subarray(0, payload.length - 1));
+      });
+      await reading;
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+      client!.end(payload.subarray(payload.length - 1));
+      expect(await response).toBe(409);
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
+      const chosen = { host: 'browser', browser: 'f'.repeat(32), engine: 'gecko' };
+      expect((await request('POST', '/models', { ...chosen, body: observation })).status).toBe(200);
+      expect((await request('POST', '/models', { ...chosen, body: observation })).status).toBe(409);
+      expect(catalog.getChatModels().models).toEqual(observation.models);
+    } finally {
+      probe.mockRestore();
+      client?.destroy();
+      await response?.catch(() => undefined);
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
+  }, 15_000);
+
+  it('refuses an initially foreign catalog report even when its browser becomes selected before body completion', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    await pair();
+    let client: http.ClientRequest | undefined;
+    let response: Promise<number> | undefined;
+    const original = http.IncomingMessage.prototype.on;
+    let entered!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const probe = vi.spyOn(http.IncomingMessage.prototype, 'on').mockImplementation(function (
+      this: http.IncomingMessage, event: string | symbol, listener: (...args: any[]) => void
+    ) {
+      const result = original.call(this, event, listener);
+      if (this.url === '/models' && event === 'data') entered();
+      return result;
+    });
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const nonce = catalog.pendingChatModelRequest()!.nonce;
+      const payload = Buffer.from(JSON.stringify({ nonce, models: [{ id: 'gpt-6-thinking', label: 'GPT-6 Thinking', efforts: ['high'] }] }));
+      response = new Promise<number>((resolve, reject) => {
+        client = http.request(`${base}/models`, { method: 'POST', headers: {
+          origin: EXTENSION_ORIGIN, authorization: `Bearer ${token}`,
+          'content-type': 'application/json', 'content-length': String(payload.length),
+          'x-extension-host': 'browser', 'x-extension-browser': 'c'.repeat(32),
+          'x-extension-version': APP_VERSION, 'x-extension-protocol': String(BRIDGE_PROTOCOL)
+        } }, res => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)); });
+        client.on('error', reject);
+        client.write(payload.subarray(0, payload.length - 1));
+      });
+      await reading;
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      client!.end(payload.subarray(payload.length - 1));
+      expect(await response).toBe(409);
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
+      expect((await request('POST', '/models', { host: 'browser', browser: 'c'.repeat(32), body: JSON.parse(payload.toString('utf8')) })).status).toBe(200);
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+    } finally {
+      probe.mockRestore();
+      client?.destroy();
+      await response?.catch(() => undefined);
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
+  }, 15_000);
+
+  it('does not disclose a catalog nonce after the selected browser changes during an async status response', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const plugins = await import('../src/main/plugin-refresh.js');
+    const previous = getConfig();
+    const gate = faultGate();
+    let pending: Promise<Reply> | undefined;
+    await pair();
+    const probe = vi.spyOn(plugins, 'authorizedPluginRefreshPublications').mockImplementation(async () => {
+      await gate.hold();
+      return [];
+    });
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const nonce = catalog.pendingChatModelRequest()!.nonce;
+      pending = request('GET', '/status', { host: 'browser', browser: 'c'.repeat(32) });
+      await gate.entered;
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+      gate.release();
+      expect((await pending).body.modelCatalogRequest).toBeNull();
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
+    } finally {
+      gate.release();
+      await pending?.catch(() => undefined);
+      probe.mockRestore();
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
+  }, 15_000);
+
+  // #1852: with the built-in browser chosen, the prime chat still open in Chrome collected one of
+  it('revives a page-unreachable catalog only on a chosen idle page report, without opening a browser', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    const builtIn = 'd'.repeat(32), foreign = 'c'.repeat(32);
+    const chat = '4b7f32d9-a1c0-42ba-824c-ab0a99b7d270';
+    await pair();
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+      catalog.resetChatModelsForTests();
+      vi.useFakeTimers();
+      catalog.requestChatModels(false);
+      const first = catalog.pendingChatModelRequest()!;
+      expect(catalog.observeChatModels({ nonce: first.nonce, waiting: 'page_unreachable' })).toBe(true);
+      vi.setSystemTime(Date.now() + 120001);
+      expect(catalog.getChatModels().state).toBe('unavailable');
+      vi.useRealTimers();
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      // A foreign Chromium page cannot consume the one attempt before the
+      // built-in companion has even appeared on this bridge.
+      await request('GET', `/activity?conversationId=${chat}&generating=0`, { browser: foreign, host: 'browser' });
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      await request('GET', '/status', { browser: builtIn, host: 'cos' });
+      await request('GET', `/activity?conversationId=${chat}&generating=0`, { browser: foreign, host: 'browser' });
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      await request('GET', `/activity?conversationId=${chat}&generating=1`, { browser: builtIn, host: 'cos' });
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      // Old extensions that omit generation state may be busy. Do not spend
+      // the one retry until an explicit idle observation arrives.
+      await request('GET', `/activity?conversationId=${chat}`, { browser: builtIn, host: 'cos' });
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      await request('GET', `/activity?conversationId=${chat}&generating=0`, { browser: builtIn, host: 'cos' });
+      expect(catalog.pendingChatModelRequest()).toMatchObject({ allowOpen: false });
+      const second = catalog.pendingChatModelRequest()!.nonce;
+      await request('GET', `/activity?conversationId=${chat}&generating=0`, { browser: builtIn, host: 'cos' });
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(second);
+      expect(recoveryBrowserWake).not.toHaveBeenCalledWith(expect.stringContaining('cos-model-catalog='), true, true);
+    } finally {
+      vi.useRealTimers();
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
+  });
+
+  it('does not spend the one passive catalog retry from Chromium when Firefox is chosen', async () => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    const chat = '3e9891e1-c3b9-4378-a89f-725d06ad2714';
+    await pair();
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+      catalog.resetChatModelsForTests();
+      vi.useFakeTimers();
+      catalog.requestChatModels(false);
+      expect(catalog.observeChatModels({
+        nonce: catalog.pendingChatModelRequest()!.nonce, waiting: 'page_unreachable'
+      })).toBe(true);
+      vi.advanceTimersByTime(120000);
+      expect(catalog.getChatModels().state).toBe('unavailable');
+      vi.useRealTimers();
+      await request('GET', `/activity?conversationId=${chat}&generating=0`,
+        { browser: 'c'.repeat(32), host: 'browser' });
+      expect(catalog.pendingChatModelRequest()).toBeNull();
+      await request('GET', `/activity?conversationId=${chat}&generating=0`,
+        { browser: 'f'.repeat(32), host: 'browser', engine: 'gecko' });
+      expect(catalog.pendingChatModelRequest()).toMatchObject({ allowOpen: false });
+    } finally {
+      vi.useRealTimers();
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
+    }
+  });
+
+  it.each([
+    { selected: 'cos', chosen: { host: 'cos', browser: 'b'.repeat(32) },
+      foreign: { host: 'browser', browser: 'c'.repeat(32) } },
+    { selected: 'firefox', chosen: { host: 'browser', browser: 'f'.repeat(32), engine: 'gecko' },
+      foreign: { host: 'browser', browser: 'c'.repeat(32) } }
+  ] as const)('offers and accepts model discovery only from the chosen %s browser kind', async ({ selected, chosen, foreign }) => {
+    const catalog = await import('../src/main/chat-models.js');
+    const previous = getConfig();
+    await pair();
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: selected } });
+      catalog.resetChatModelsForTests();
+      catalog.requestChatModels(false);
+      const pending = catalog.pendingChatModelRequest()!;
+      const observation = {
+        nonce: pending.nonce,
+        models: [{ id: 'gpt-6-thinking', label: 'GPT-6 Thinking', efforts: ['medium', 'high'] }]
+      };
+      // The selected CoS browser has not yet reported itself. A still-running
+      // external Chromium extension must not receive the request or complete it.
+      expect((await request('GET', '/status', foreign)).body.modelCatalogRequest).toBeNull();
+      expect((await request('POST', '/models', { ...foreign, body: observation })).status).toBe(409);
+      expect(catalog.pendingChatModelRequest()?.nonce).toBe(pending.nonce);
+      expect(catalog.getChatModels().models).toEqual([]);
+      expect((await request('GET', '/status', chosen)).body.modelCatalogRequest).toMatchObject({
+        nonce: pending.nonce, allowOpen: false
+      });
+      expect((await request('POST', '/models', { ...chosen, body: observation })).body.ok).toBe(true);
+      expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: observation.models });
+    } finally {
+      catalog.resetChatModelsForTests();
+      await saveConfig(previous);
     }
   });
 
@@ -15256,6 +15741,379 @@ describe('unattributed activity recovery', () => {
       expect((await getSession(sessionId))?.activeTurnId).toBe('next-native-turn');
       expect(sessionActivityExpiresAt((await getSession(sessionId))!)).toBe(nextExpiry);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('retains a frequently observed closed-tab reason across more than 500 distinct observations', async () => {
+    const goal = await import('../src/main/goal.js');
+    const { onLog } = await import('../src/main/logger.js');
+    const saved = goal.snapshotGoalSwitches();
+    const chats = Array.from({ length: 501 }, () => randomUUID());
+    const sessions = [];
+    const status = 'The browser is closed or disconnected. Recovery waits until you open it.';
+    let hotLogs = 0;
+    const off = onLog(entry => {
+      if (entry.message === `bridge: ${chats[0]}: ${status}`) hotLogs++;
+    });
+    try {
+      for (const conversationId of chats) {
+        const session = await createSession({ conversationId });
+        sessions.push(session);
+        await sessionStoreModule.endSession(session.id, true, conversationId);
+      }
+      const preferences = (ids: string[]) => goal.restoreGoalSwitches({ version: 1, savedAt: Date.now(), switches: ids.map(conversationId => ({
+        conversationId, enabled: true, mode: 'loop', keepRunningWhenTabClosed: true, at: Date.now()
+      })) });
+      preferences([chats[0]!]);
+      expect(goal.goalKeepsRunningWhenTabClosed(chats[0]!)).toBe(true);
+      expect((await getSession(sessions[0]!.id))?.browserRecoveryDismissedAt).toBeDefined();
+      expect((await sessionControlsFor(sessions[0]!.id)).closedTabRecoveryStatus).toBe(status);
+      expect(hotLogs).toBe(1);
+      for (const cold of sessions.slice(1)) {
+        preferences([chats[0]!, cold.conversationId!]);
+        expect((await sessionControlsFor(cold.id)).closedTabRecoveryStatus).toBe(status);
+        expect((await sessionControlsFor(sessions[0]!.id)).closedTabRecoveryStatus).toBe(status);
+      }
+      expect(hotLogs).toBe(1);
+    } finally {
+      off();
+      goal.restoreGoalSwitches(saved);
+    }
+  }, 120_000);
+
+  it('does not log an old closed-tab status after a last async controls read rebinds the session', async () => {
+    await pair();
+    const from = randomUUID(), to = randomUUID();
+    const session = await createSession({ conversationId: from });
+    await setSessionAutomation(session.id, 'loop', true);
+    const boundary = sessionStoreModule.readRecoveryBoundary;
+    const gate = faultGate();
+    let observations = 0;
+    const probe = vi.spyOn(sessionStoreModule, 'readRecoveryBoundary').mockImplementation(async (...args) => {
+      if (args[0] === session.id && ++observations === 2) await gate.hold();
+      return boundary(...args);
+    });
+    let pending: Promise<unknown> | undefined;
+    try {
+      pending = sessionControlsFor(session.id);
+      await gate.entered;
+      expect(await sessionStoreModule.rebindSession(session.id, from, to)).toBe(true);
+      gate.release();
+      await expect(pending).rejects.toThrow('conversation_changed');
+      expect((await getSession(session.id))?.conversationId).toBe(to);
+      expect(getLog().filter(entry => entry.message.includes(`bridge: ${from}: The tab was not reopened`))).toEqual([]);
+    } finally {
+      gate.release();
+      await pending?.catch(() => undefined);
+      probe.mockRestore();
+    }
+  });
+
+  // Cross-test of upstream #2361 stalled queue and #2250 opt-in closed-tab one-shot.
+  it.each(['goal', 'loop'] as const)('replaces stalled %s ticket with one manual-close reopen', async mode => {
+    const previous = getConfig();
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turn = 'stalled-close-turn', browser = 'crossstalledbrowser1';
+      await events(chat, [{ kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() }, openTurn(turn)]);
+      const sessionId = (await request('GET', '/activity?conversationId=' + chat)).body.sessionId;
+      const { setSessionAutomation, setSessionKeepRunningWhenClosed } = await import('../src/main/bridge.js');
+      const { goalPendingReplyFor } = await import('../src/main/goal.js');
+      await setSessionAutomation(sessionId, mode, true);
+      await setSessionKeepRunningWhenClosed(sessionId, true, chat);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(1000);
+      await events(chat, [{ kind: 'assistant_message', messageId: 'cross-final', turnId: turn,
+        time: Date.now(), text: 'Still working.', final: true, state: 'final', activeNow: true, goalEligible: true },
+        endTurn(turn, 'completed')]);
+      const pending = goalPendingReplyFor(chat);
+      expect(pending).not.toBeNull();
+      const poll = async (path = '/status') => ((await request('GET', path, { browser })).body.repairs ?? []) as
+        Array<{ conversationId: string; token: string; reason: string; openOnly?: boolean; requiresClaim?: boolean }>;
+      const oldRows = ((await request('POST', '/status', { browser,
+        body: { openConversations: [chat], stalledConversations: [chat] } })).body.repairs ?? []) as
+        Array<{ conversationId: string; token: string; reason: string }>;
+      const stalled = oldRows.find(row => row.conversationId === chat);
+      expect(stalled).toMatchObject({ reason: 'stalled', conversationId: chat });
+      expect((await request('POST', '/closed', { browser, body: { conversationId: chat, manual: true } })).body.ok).toBe(true);
+      const [reopen] = (await poll()).filter(row => row.conversationId === chat);
+      expect(reopen).toMatchObject({ reason: 'no-tab', openOnly: true, requiresClaim: true });
+      if (!reopen) throw new Error('missing one-shot manual-close ticket');
+      expect(reopen.token).not.toBe(stalled!.token);
+      await poll('/status?repaired=' + encodeURIComponent(stalled!.token) + '&repairAction=reloaded');
+      expect((await request('POST', '/repairs/claim', { browser, body: { token: stalled!.token } })).body.allowed).toBe(false);
+      await request('POST', '/closed', { browser, body: { conversationId: chat, manual: true } });
+      expect((await poll()).filter(row => row.conversationId === chat))
+        .toEqual([expect.objectContaining({ token: reopen.token, reason: 'no-tab' })]);
+      const claim = () => request('POST', '/repairs/claim', { browser, body: { token: reopen.token } });
+      const open = () => request('POST', '/repairs/open', { browser, body: { token: reopen.token } });
+      expect((await claim()).body.allowed).toBe(true);
+      expect((await claim()).body.allowed).toBe(false);
+      expect((await open()).body.allowed).toBe(true);
+      expect((await open()).body.allowed).toBe(false);
+      await poll('/status?repaired=' + encodeURIComponent(reopen.token) + '&repairAction=reopened');
+      expect((await poll()).filter(row => row.conversationId === chat)).toEqual([]);
+      expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId });
+    } finally {
+      vi.useRealTimers();
+      await saveConfig(previous);
+    }
+  });
+  it.each([
+    ['goal', 'reopen'], ['loop', 'reopen'], ['goal', 'off'], ['loop', 'off'],
+    ['goal', 'return'], ['loop', 'return'], ['goal', 'duplicate'], ['loop', 'duplicate'],
+    ['goal', 'old-extension'], ['loop', 'old-extension'],
+    ['goal', 'concurrent-close'], ['loop', 'concurrent-close'],
+    ['goal', 'mode-change'], ['loop', 'mode-change'],
+    ['goal', 'off-after-claim'], ['loop', 'off-after-claim'],
+    ['goal', 'opt-out-after-claim'], ['loop', 'opt-out-after-claim'],
+    ['goal', 'browser-identity'], ['loop', 'concurrent-open'], ['goal', 'failure'],
+    ['loop', 'off-after-open'], ['goal', 'late-ack'], ['loop', 'cooldown'], ['goal', 'restart-cooldown'], ['loop', 'clock-cooldown'],
+    ['goal', 'default-off'], ['loop', 'legacy-close'], ['goal', 'no-ack'],
+    ['loop', 'block-after-claim'], ['goal', 'pause-after-claim'], ['loop', 'opt-out-after-open'],
+    ['goal', 'progress-write-failure'], ['goal', 'restart-unspent'], ['loop', 'restart-unconfirmed'],
+    ['goal', 'restart-during-close'], ['goal', 'restart-status-log']
+  ] as const)('reopens an opt-in %s tab with an owed final once (%s)', async (mode, scenario) => {
+    const previous = getConfig();
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turn = 'keep-running-final';
+      const browser = 'automationclosebrowser1', foreignBrowser = 'automationclosebrowser2';
+      const claim = (token: string, other = browser, openOnly = true) => request('POST', '/repairs/claim', { browser: other, body: { token }, openOnly });
+      const open = (token: string, other = browser, openOnly = true) => request('POST', '/repairs/open', { browser: other, body: { token }, openOnly });
+      const poll = async (query = '', other = browser) => (await request('GET', '/status' + query, { browser: other })).body.repairs ?? [];
+      await events(chat, [{ kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() }, openTurn(turn)]);
+      const sessionId = (await request('GET', `/activity?conversationId=${chat}`)).body.sessionId;
+      const { setSessionAutomation, setSessionKeepRunningWhenClosed } = await import('../src/main/bridge.js');
+      const { goalPendingReplyFor, goalKeepsRunningWhenTabClosed } = await import('../src/main/goal.js');
+      await setSessionAutomation(sessionId, mode, true);
+      if (scenario !== 'default-off') await setSessionKeepRunningWhenClosed(sessionId, true, chat);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(1000);
+      await events(chat, [{ kind: 'assistant_message', messageId: 'keep-running-answer', turnId: turn, time: Date.now(),
+        text: 'Work remains.', final: true, state: 'final', activeNow: true, goalEligible: true }, endTurn(turn, 'completed')]);
+      const pending = goalPendingReplyFor(chat);
+      expect(pending).not.toBeNull();
+      expect(goalKeepsRunningWhenTabClosed(chat)).toBe(scenario !== 'default-off');
+      const close = () => request('POST', '/closed', { browser, openOnly: scenario !== 'legacy-close', body: { conversationId: chat, manual: true } });
+      if (scenario === 'restart-during-close') {
+        const gate = faultGate();
+        const original = sessionStoreModule.conversationWasSuperseded;
+        let held = false;
+        const lookup = vi.spyOn(sessionStoreModule, 'conversationWasSuperseded').mockImplementation(async id => {
+          if (id === chat && !held && (await getSession(sessionId))?.browserRecoveryDismissedAt !== undefined) {
+            held = true;
+            await gate.hold();
+          }
+          return original(id);
+        });
+        const closing = close();
+        let stopping: Promise<void> | undefined;
+        try {
+          await gate.entered;
+          stopping = stopBridge();
+          await vi.waitFor(() => expect(bridgePort()).toBeNull());
+          gate.release();
+          expect((await closing).body.ok).toBe(true);
+          await stopping;
+          await startBridge();
+          base = `http://127.0.0.1:${bridgePort()}`;
+          await pair();
+          expect(await poll()).toEqual([]);
+          expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe('The tab was not reopened: recovery permission was withdrawn.');
+          expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId });
+        } finally {
+          gate.release();
+          await closing.catch(() => undefined);
+          await stopping;
+          lookup.mockRestore();
+        }
+        return;
+      }
+      if (scenario === 'concurrent-close') await Promise.all([close(), close(), close()]);
+      else await close();
+      if (scenario === 'restart-status-log') {
+        // Process-local status and browser presence are gone, but the durable
+        // deliberate-close fence survives. Reading controls must not rearm it.
+        resetBridgeForTests();
+        const disconnected = 'The browser is closed or disconnected. Recovery waits until you open it.';
+        const notOwed = 'The tab was not reopened: no current authorized Goal or Loop work.';
+        const count = (status: string) => getLog().filter(entry => entry.message === `bridge: ${chat}: ${status}`).length;
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe(disconnected);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe(disconnected);
+        expect(count(disconnected)).toBe(1);
+        await pair();
+        expect(await poll()).toEqual([]);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe(notOwed);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe(notOwed);
+        expect(count(notOwed)).toBe(1);
+        await unpair();
+        const disconnectedReads = await Promise.all(Array.from({ length: 4 }, () => sessionControlsFor(sessionId)));
+        expect(disconnectedReads.map(view => view.closedTabRecoveryStatus)).toEqual(Array(4).fill(disconnected));
+        expect(count(disconnected)).toBe(2);
+        expect((await getSession(sessionId))?.browserRecoveryDismissedAt).toBeDefined();
+        return;
+      }
+      if (scenario === 'old-extension') {
+        expect((await request('GET', '/status', { browser, openOnly: false })).body.repairs).toEqual([]);
+      }
+      if (scenario === 'default-off' || scenario === 'legacy-close') {
+        expect(await poll()).toEqual([]);
+        expect((await getSession(sessionId))?.browserRecoveryDismissedAt).toBeDefined();
+        return;
+      }
+      const [repair] = await poll();
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'no-tab', openOnly: true, requiresClaim: true });
+      expect(goalPendingReplyFor(chat)).toEqual(pending);
+      if (scenario === 'mode-change') {
+        const { setGoalSwitchNow } = await import('../src/main/goal.js');
+        await setGoalSwitchNow(chat, mode === 'goal' ? 'loop' : 'goal', true);
+        expect((await claim(repair!.token)).body.allowed).toBe(false);
+        return;
+      }
+      if (scenario === 'old-extension') {
+        expect((await claim(repair!.token, browser, false)).body.allowed).toBe(false);
+      }
+      if (scenario === 'off') {
+        await setSessionAutomation(sessionId, 'off', true);
+        expect((await claim(repair!.token)).body.allowed).toBe(false);
+        expect(await poll()).toEqual([]);
+        return;
+      }
+      if (scenario === 'return') {
+        await vi.advanceTimersByTimeAsync(1);
+        await request('GET', `/activity?conversationId=${chat}`);
+        expect((await claim(repair!.token)).body.allowed).toBe(false);
+        return;
+      }
+      if (scenario === 'duplicate') {
+        await close();
+      }
+      if (scenario === 'browser-identity') {
+        expect(await poll('', foreignBrowser)).toEqual([]);
+        expect((await claim(repair!.token, foreignBrowser)).body.allowed).toBe(false);
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body.allowed).toBe(false);
+      }
+      expect((await claim(repair!.token)).body.allowed).toBe(true);
+      expect((await claim(repair!.token)).body.allowed).toBe(false);
+      if (scenario === 'restart-unspent') {
+        await stopBridge(); await startBridge();
+        base = `http://127.0.0.1:${bridgePort()}`;
+        await pair();
+        expect(await poll()).toEqual([]);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe('The tab was not reopened: recovery permission was withdrawn.');
+        expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId });
+        return;
+      }
+      if (scenario === 'off-after-claim' || scenario === 'opt-out-after-claim' ||
+          scenario === 'block-after-claim' || scenario === 'pause-after-claim') {
+        if (scenario === 'off-after-claim') await setSessionAutomation(sessionId, 'off', true);
+        else if (scenario === 'opt-out-after-claim') await setSessionKeepRunningWhenClosed(sessionId, false, chat);
+        else if (scenario === 'block-after-claim') setChatBlocked(chat, true);
+        else {
+          const { noteChatLimit } = await import('../src/main/chats-at-once.js');
+          await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, chatsAtOnce: 2 } });
+          noteChatLimit(chat, Date.now() + 60_000, Date.now());
+          noteChatLimit(foreignBrowser, Date.now() + 60_000, Date.now());
+        }
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        return;
+      }
+      expect((await open(repair!.token, browser, false)).body.allowed).toBe(false);
+      if (scenario === 'browser-identity') expect((await open(repair!.token, foreignBrowser)).body.allowed).toBe(false);
+      if (scenario === 'concurrent-open') {
+        const pair = await Promise.all([open(repair!.token), open(repair!.token)]);
+        expect(pair.filter(r => r.body.allowed)).toHaveLength(1);
+      } else expect((await open(repair!.token)).body.allowed).toBe(true);
+      expect((await open(repair!.token)).body.allowed).toBe(false);
+      if (scenario === 'restart-unconfirmed') {
+        await stopBridge(); await startBridge();
+        base = `http://127.0.0.1:${bridgePort()}`;
+        await pair();
+        expect(await poll()).toEqual([]);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe('The browser did not confirm the reopen. No further attempt was authorized.');
+        expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId });
+        return;
+      }
+      if (scenario === 'failure') {
+        await poll(`?repairFailed=${repair!.token}&repairAction=reopened&why=error`);
+        expect(await poll()).toEqual([]);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toContain('could not be reopened');
+        return;
+      }
+      if (scenario === 'no-ack') {
+        await vi.advanceTimersByTimeAsync(180001);
+        expect(await poll()).toEqual([]);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toContain('did not confirm');
+        return;
+      }
+      if (scenario === 'off-after-open') {
+        await setSessionAutomation(sessionId, 'off', true);
+        await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        expect(goalPendingReplyFor(chat)).toBeNull();
+        return;
+      }
+      if (scenario === 'opt-out-after-open') {
+        await setSessionKeepRunningWhenClosed(sessionId, false, chat);
+        await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+        expect((await open(repair!.token)).body.allowed).toBe(false);
+        expect(goalKeepsRunningWhenTabClosed(chat)).toBe(false);
+        expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId });
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe('The app reopened the closed tab.');
+        return;
+      }
+      if (scenario === 'progress-write-failure') {
+        const recorder = await import('../src/main/session/recorder.js');
+        const fail = vi.spyOn(recorder, 'recordProgress').mockRejectedValueOnce(new Error('terminal progress write failed'));
+        try {
+          await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+          await vi.advanceTimersByTimeAsync(1);
+          await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+          expect((await open(repair!.token)).body.allowed).toBe(false);
+          expect(await poll()).toEqual([]);
+          expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toBe('The app reopened the closed tab.');
+          expect(fail).toHaveBeenCalled();
+        } finally { fail.mockRestore(); }
+        return;
+      }
+      if (scenario !== 'late-ack') await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+      await vi.advanceTimersByTimeAsync(1);
+      await request('GET', `/activity?conversationId=${chat}`);
+      expect((await getSession(sessionId))?.browserRecoveryDismissedAt).toBeUndefined();
+      if (scenario === 'late-ack') {
+        await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+        await poll(`?repaired=${repair!.token}&repairAction=reopened`);
+      }
+      expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: pending!.replyId, acceptedAt: pending!.acceptedAt });
+      if (scenario === 'restart-cooldown') {
+        await stopBridge(); await startBridge();
+        base = `http://127.0.0.1:${bridgePort()}`;
+        await pair();
+      }
+      if (scenario === 'clock-cooldown') {
+        // Wall time moves forward, but fewer than three real minutes elapsed.
+        vi.setSystemTime(Date.now() + 60 * 60_000);
+      }
+      if (scenario === 'cooldown' || scenario === 'restart-cooldown' || scenario === 'clock-cooldown') {
+        await close();
+        expect(await poll()).toEqual([]);
+        expect((await sessionControlsFor(sessionId)).closedTabRecoveryStatus).toContain('three minutes');
+      }
+      expect(await poll()).toEqual([]);
+    } finally {
+      if (scenario === 'pause-after-claim') {
+        const { resumeAutomaticSends } = await import('../src/main/chats-at-once.js');
+        await resumeAutomaticSends();
+      }
+      vi.useRealTimers(); await saveConfig(previous);
+    }
   });
 
   it('says a Goal waits for the closed chat to open again, instead of "Answer settling"', async () => {

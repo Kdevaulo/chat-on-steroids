@@ -1146,6 +1146,7 @@ function versionHeaders() {
   return {
     'x-extension-version': version,
     'x-extension-protocol': String(BRIDGE_PROTOCOL),
+    'x-extension-open-only': '1',
     ...(workerStampValue ? { 'x-extension-build': workerStampValue } : {}),
     ...(browserId ? { 'x-extension-browser': browserId } : {}),
     // The app tells the person's own browser apart from the CoS browser's copy of this extension.
@@ -1385,12 +1386,13 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
  * The app answers 404 for a command that has been cancelled, superseded, or already
  * sent, so a stale marker types nothing.
  */
-async function redeemCommand(id, client, conversationId = null, projectEntry = false) {
+async function redeemCommand(id, client, conversationId = null, projectEntry = false, modelRecoveryNonce = null) {
   await load();
   if (!id || settled.includes(id)) return { ok: true, command: null };
   const body = { id, client };
   if (projectEntry === true) body.projectEntry = true;
   if (typeof conversationId === 'string' && conversationId) body.conversationId = conversationId;
+  if (modelRecoveryNonce) body.modelRecoveryNonce = modelRecoveryNonce;
   const result = await call('/commands/redeem', { method: 'POST', body: JSON.stringify(body) });
   if (result.status === 404) return { ok: true, command: null, gone: true };
   // Another page already owns this command. Not an error to report: this page simply is not
@@ -1569,6 +1571,21 @@ async function ackDesktopInput(id, owner, conversationId, messageId) {
 function commandMarkerId(value) {
   const id = typeof value === 'string' ? value.trim() : '';
   return id && id.length <= 128 ? id : null;
+}
+
+/** A recovery may reload only its own marked fresh home, never a conversation or Project. */
+function modelRecoveryHome(tab, id, clean) {
+  if (!tab || tab.incognito || tab.pendingUrl) return false;
+  try {
+    const url = new URL(tab.url);
+    if (url.origin !== 'https://chatgpt.com' || url.pathname !== '/') return false;
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    const queryId = url.searchParams.get('clf'), hashId = fragment.get('clf');
+    if ((queryId || hashId) !== id || (queryId && queryId !== id) || (hashId && hashId !== id)) return false;
+    const allowed = clean ? ['clf'] : ['clf', 'model', 'reasoning_effort'];
+    return [...url.searchParams.keys()].every(key => allowed.includes(key)) &&
+      [...fragment.keys()].every(key => key === 'clf');
+  } catch { return false; }
 }
 
 /**
@@ -2070,12 +2087,14 @@ async function groupTargetWindow() {
  * extension allowed in incognito, Chrome put it in whichever window was last focused, and ChatGPT
  * is signed out there. Without a regular window it opens one.
  */
-async function createUserWindowTab(url, active) {
+async function createUserWindowTab(url, active, authorize) {
   // Firefox for Android has no windows to choose from (and no incognito window beside them).
   if (typeof chrome.windows?.getLastFocused !== 'function' || typeof chrome.windows?.getAll !== 'function') {
+    if (authorize && !await authorize()) return null;
     return chrome.tabs.create({ url, active });
   }
   const windowId = await groupTargetWindow();
+  if (authorize && !await authorize()) return null;
   if (Number.isInteger(windowId)) return chrome.tabs.create({ url, windowId, active });
   const window = await chrome.windows.create({ url, type: 'normal', incognito: false, focused: active });
   if (!Number.isInteger(window?.id) || !window.tabs?.[0]) throw new Error('chat_window_not_ready');
@@ -2086,12 +2105,13 @@ async function createUserWindowTab(url, active) {
  * made here is collapsed: collapsing one that holds the window's active tab would switch the
  * user's tab. Null hands the tab to window mode before anything was created.
  */
-async function createGroupedTab(url) {
+async function createGroupedTab(url, authorize) {
   let group = await storedBackgroundGroup();
   const windowId = group ? group.windowId : await groupTargetWindow();
   if (!Number.isInteger(windowId)) return null;
   const members = group ? await chrome.tabs.query({ groupId: group.id }).catch(() => []) : [];
   const indexes = (Array.isArray(members) ? members : []).filter(tab => tab.windowId === windowId && Number.isInteger(tab.index)).map(tab => tab.index);
+  if (authorize && !await authorize()) return null;
   const tab = await chrome.tabs.create({ url, windowId, active: false, ...(indexes.length ? { index: Math.max(...indexes) + 1 } : {}) });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -2201,15 +2221,16 @@ async function inAppGroup(tab) {
   return (await storedBackgroundGroup())?.id === tab.groupId;
 }
 /** Only app-owned windows are sized; no tab placement changes window focus/state. */
-async function createChatTab(url, background = false, active = !background) {
-  if (!background) return createUserWindowTab(url, active);
+async function createChatTab(url, background = false, active = !background, authorize) {
+  if (!background) return createUserWindowTab(url, active, authorize);
   return inBackgroundWindow(async () => {
     if (groupsAvailable()) {
       // A grouped tab is always inactive: selecting it would switch the user's own window.
-      const grouped = await createGroupedTab(url);
+      const grouped = await createGroupedTab(url, authorize);
       if (grouped) return grouped;
     }
     const existing = await storedBackgroundWindow();
+    if (authorize && !await authorize()) return null;
     if (existing) {
       return chrome.tabs.create({ url, windowId: existing.id, active });
     }
@@ -2220,6 +2241,42 @@ async function createChatTab(url, background = false, active = !background) {
     await rememberBackgroundWindow(window.id);
     await chrome.windows.update(window.id, { state: 'minimized', focused: false });
     return window.tabs[0];
+  });
+}
+
+/** The deliberate-close lane may use an existing window, never create a new
+ * window or ask the OS to start a browser. Explicit windowId is important:
+ * tabs.create without it can create a window when the last one just closed. */
+async function reopenClosedChat(conversationId, background, authorize) {
+  return inBackgroundWindow(async () => {
+    if (typeof chrome.windows?.getAll !== 'function' || typeof chrome.windows?.get !== 'function')
+      return { reason: 'browser-closed' };
+    const eligible = w => Number.isInteger(w?.id) && w.type === 'normal' && w.incognito !== true;
+    const present = async () => (await chrome.tabs.query({ url: CHATGPT_TAB_URLS }))
+      .some(tab => conversationForTab(tab) === conversationId);
+    if (await present()) return { present: true };
+    const windows = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter(eligible);
+    if (!windows.length) return { reason: 'browser-closed' };
+    const group = background && groupsAvailable() ? await storedBackgroundGroup() : null;
+    const preferred = background ? group?.windowId ?? (await storedBackgroundWindow())?.id : null;
+    const regular = await groupTargetWindow();
+    const window = windows.find(w => w.id === preferred) || windows.find(w => w.id === regular) ||
+      windows.sort((a, b) => a.id - b.id)[0];
+    if (await present()) return { present: true };
+    if (!await authorize()) return { reason: 'changed' };
+    // A person or another action may return the page while the permit is
+    // being committed. Spending it does not oblige us to open another copy.
+    if (await present()) return { present: true };
+    const current = await chrome.windows.get(window.id).catch(() => null);
+    if (!eligible(current) || current.id !== window.id) return { reason: 'browser-closed' };
+    if (await present()) return { present: true };
+    const tab = await chrome.tabs.create({ url: `https://chatgpt.com/c/${encodeURIComponent(conversationId)}`,
+      windowId: window.id, active: false });
+    if (!Number.isInteger(tab?.id)) throw new Error('closed_tab_not_ready');
+    // Grouping is placement only: the tab already exists. A disappearing
+    // group cannot purchase another create, move to a new window, or reload.
+    if (group?.windowId === window.id) await chrome.tabs.group({ groupId: group.id, tabIds: [tab.id] }).catch(() => undefined);
+    return { opened: true };
   });
 }
 
@@ -3885,6 +3942,7 @@ async function maintainOnce() {
       token: entry && typeof entry.token === 'string' ? entry.token : '',
       reason: typeof entry?.reason === 'string' ? entry.reason : '',
       requiresClaim: entry?.requiresClaim === true,
+      openOnly: entry?.openOnly === true,
       continueFollows: entry?.continueFollows === true,
       suspended: entry?.reason === 'stalled',
       focus: Boolean(entry && entry.focus === true),
@@ -4017,7 +4075,7 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent, openOnly } of repairs) {
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
@@ -4038,6 +4096,24 @@ async function performBrowserRepairs(repairs, policy) {
     const repairAction = target ? 'reloaded' : 'reopened';
     try {
       const documentId = target ? tabDocuments[String(target.id)] : null;
+      // A deliberate-close opt-in buys one missing tab, not permission to
+      // reload a page the user or another browser command has already returned.
+      if (openOnly === true && reason === 'no-tab') {
+        if (target) {
+          await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=present`);
+          continue;
+        }
+        if (policy.browserOnly === true || !requiresClaim) continue;
+        const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
+        if (!claim.ok || claim.data?.allowed !== true) continue;
+        const outcome = await reopenClosedChat(conversationId, policy.background === true, async () => {
+          const permit = await call('/repairs/open', { method: 'POST', body: JSON.stringify({ token }) });
+          return permit.ok && permit.data?.allowed === true;
+        });
+        if (outcome.opened || outcome.present) await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=${outcome.opened ? 'reopened' : 'present'}`);
+        else await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=reopened&why=${outcome.reason}`);
+        continue;
+      }
       // Suspension grants a reload of a still-suspended shell, never a new tab.
       if (suspended) {
         if (!target) continue;
@@ -5484,14 +5560,55 @@ const HANDLERS = {
     const expiresAt = result.data?.expiresAt;
     return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
   },
+  /** Prepare only one same-tab, pre-Send handoff. No prompt or credential rides the URL. */
+  async model_recovery(message, _sender, source) {
+    const id = commandMarkerId(message.id), client = String(message.client || '');
+    if (!id || !client || client.length > 64 || !message.diagnostic ||
+        JSON.stringify(message.diagnostic).length > 8192 || !ownsDocument(source) || !browserId ||
+        !modelRecoveryHome(await chrome.tabs.get(source.tab).catch(() => null), id, false) ||
+        !ownsDocument(source)) return { ok: false };
+    const storageKey = 'clfModelRecovery:' + source.tab;
+    try {
+      const prior = (await chrome.storage.session.get(storageKey))[storageKey];
+      if (prior?.id === id) return { ok: false };
+      const nonce = [...globalThis.crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      // Session storage survives service-worker suspension, but not a browser
+      // restart. A duplicated tab or restarted browser has no such tab custody.
+      await chrome.storage.session.set({ [storageKey]: { id, nonce, documentId: source.documentId } });
+      if (!ownsDocument(source) || !modelRecoveryHome(await chrome.tabs.get(source.tab).catch(() => null), id, false) ||
+          !ownsDocument(source)) return { ok: false };
+      const result = await call('/commands/model-recovery', { method: 'POST', body: JSON.stringify({
+        id, client, nonce, diagnostic: message.diagnostic
+      }) });
+      return { ok: result.ok === true && result.data?.allowed === true && ownsDocument(source) };
+    } catch { return { ok: false }; }
+  },
   /** The marked page asking for the one command it was opened for. */
-  async redeem(message) {
-    return redeemCommand(
-      String(message.id || ''),
+  async redeem(message, _sender, source) {
+    const id = String(message.id || '');
+    let nonce = null;
+    const storageKey = 'clfModelRecovery:' + source?.tab;
+    if (!message.conversationId && !message.projectEntry && ownsDocument(source)) {
+      try {
+        const saved = (await chrome.storage.session.get(storageKey))[storageKey];
+        if (saved?.id === id && saved.documentId !== source.documentId &&
+            modelRecoveryHome(await chrome.tabs.get(source.tab).catch(() => null), id, true) &&
+            ownsDocument(source)) nonce = saved.nonce;
+      } catch { /* A missing proof cannot transfer a recovery lease. */ }
+    }
+    const result = await redeemCommand(
+      id,
       String(message.client || ''),
       typeof message.conversationId === 'string' ? message.conversationId : null,
-      message.projectEntry === true
+      message.projectEntry === true,
+      nonce
     );
+    if (nonce && result.command?.modelRecoveryUsed === true) {
+      // The app now owns the new RUN_ID. An idempotent retry from that document
+      // needs no nonce; another document cannot inherit it.
+      try { await chrome.storage.session.remove(storageKey); } catch {}
+    }
+    return result;
   },
   /**
    * A revival page has positively identified the exact target chat but it is not submit-ready
@@ -5707,6 +5824,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'settings_get',
     'repair_fiber',
     'redeem',
+    'model_recovery',
     'command_step',
     'defer_revival',
     'forget_revival',
@@ -5762,6 +5880,7 @@ chrome.tabs.onRemoved.addListener((id) => {
   }
   void serializeTab(id, async () => {
     await load();
+    try { await chrome.storage.session.remove('clfModelRecovery:' + id); } catch {}
     const key = String(id), removal = tabRemovals[key];
     const byExtension = Boolean(removal && removal.documentId === tabDocuments[key] &&
       removal.navigationEpoch === tabEpochs[key] && removal.conversationId === tabConversations[key]);
