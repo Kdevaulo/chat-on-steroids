@@ -12668,9 +12668,11 @@
     // A known High take-back is different from an unavailable model (#1952).
     // Remember that proof even when the retry could no longer read the picker.
     const explicitGpt6High = ['gpt-6', 'gpt-6-thinking'].includes(boot.model) && boot.reasoningEffort === 'high';
+    const explicitGpt62High = boot.model === 'gpt-6-2-thinking' && boot.reasoningEffort === 'high';
+    const guardedHigh = explicitGpt6High || explicitGpt62High;
     let knownHighTakeBack = false, modelInterrupted = false;
     const interruptModelRecovery = event => { if (event.isTrusted) modelInterrupted = true; };
-    if (explicitGpt6High) {
+    if (guardedHigh) {
       document.addEventListener('pointerdown', interruptModelRecovery, true);
       document.addEventListener('keydown', interruptModelRecovery, true);
     }
@@ -12680,7 +12682,12 @@
       modelDiagnostic.selected.effort === 'high';
     const rememberTakeBack = () => {
       const taken = tookBack();
-      if (explicitGpt6High && exactHighTakeBack()) knownHighTakeBack = true;
+      // A positive close-read showing High was taken back must not make an
+      // unsupported model silently fall back to Medium on Resume. Only the
+      // exact GPT-6 proof below grants a clean-address recovery permit.
+      if ((explicitGpt6High && exactHighTakeBack()) ||
+          (explicitGpt62High && taken && modelDiagnostic?.outcome === 'failed' &&
+            modelDiagnostic.closed === true && modelDiagnostic.selected?.effort === 'high')) knownHighTakeBack = true;
       return taken;
     };
     let modelConfirmed = false;
@@ -12752,9 +12759,19 @@
       ), 'transient'));
     }
     const selectionConfirmedAt = Date.now();
-    const strictBootstrapModel = modelConfirmed && explicitGpt6High;
+    // GPT-6.2 High is not eligible for the GPT-6-only clean-address recovery,
+    // but a successful native selection still needs proof before insertion
+    // and immediately before Send. Respect the existing picker policy that
+    // can round an unavailable effort within the chosen model: re-prove its
+    // exact account-evaluated pair, never the saved display alias.
+    const provenHighChoice = explicitGpt6High ? { model: 'gpt-6-thinking', effort: 'high' } :
+      explicitGpt62High && typeof modelDiagnostic?.resolved?.model === 'string' &&
+      typeof modelDiagnostic?.resolved?.effort === 'string' && modelDiagnostic.resolved.effort &&
+      modelDiagnostic.resolved.model === modelDiagnostic?.after?.model &&
+      modelDiagnostic.resolved.effort === modelDiagnostic?.after?.effort ? modelDiagnostic.resolved : null;
+    const strictBootstrapModel = modelConfirmed && guardedHigh;
     const confirmBootstrapModel = current => !modelInterrupted && (!strictBootstrapModel ||
-      CLF_DOM.confirmCurrentModelSettings('gpt-6-thinking', 'high', () => current() && !modelInterrupted));
+      (provenHighChoice && CLF_DOM.confirmCurrentModelSettings(provenHighChoice.model, provenHighChoice.effort, () => current() && !modelInterrupted)));
     const publishBootstrapSelection = async (id) => {
       if (CLF_DOM.conversationId() !== id) return;
       if (boot.type === 'resume' && boot.model) {
@@ -12777,8 +12794,8 @@
           if (!(await CLF_DOM.selectModelSettings(boot.model, boot.reasoningEffort, ownsDestination))) return;
           if (!ownsDestination()) return;
           const selected = CLF_DOM.visibleModelSelection?.();
-          if (!selected || (explicitGpt6High && modelConfirmed &&
-              (selected.model !== 'gpt-6-thinking' || selected.reasoningEffort !== 'high'))) return;
+          if (!selected || (strictBootstrapModel &&
+              (selected.model !== provenHighChoice?.model || selected.reasoningEffort !== provenHighChoice?.effort))) return;
           reportedModelSelection = JSON.stringify(selected);
           emit({ kind: 'model_selection', model: selected.model,
             ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}), time: Date.now() });
@@ -12795,9 +12812,14 @@
       // The picker proved this selection before the new worker had a conversation.
       // Once Send supplies its identity, journal that proof through the ordinary
       // model-selection owner. The closed picker cannot rediscover it passively.
-      const provenModel = explicitGpt6High ? modelDiagnostic?.resolved?.model : boot.model;
+      // A successful nearest-effort choice is not the requested effort.
+      // Journal what the account's picker actually proved, not an invented
+      // "high" when the native available choice was "max".
+      const provenModel = explicitGpt62High ? provenHighChoice?.model :
+        explicitGpt6High ? modelDiagnostic?.resolved?.model : boot.model;
+      const provenEffort = explicitGpt62High ? provenHighChoice?.effort : boot.reasoningEffort;
       if (conversationId === id && provenModel) emit({ kind: 'model_selection', model: provenModel,
-        ...(boot.reasoningEffort ? { reasoningEffort: boot.reasoningEffort } : {}), time: selectionConfirmedAt });
+        ...(provenEffort ? { reasoningEffort: provenEffort } : {}), time: selectionConfirmedAt });
     };
     if (await failIfRetargeted()) return;
     // A worker brief, Resume handoff or helper prompt never goes into an anonymous signed-out chat.
@@ -13108,7 +13130,7 @@
     await clearAcknowledgedBootstrap(acknowledged);
     } finally { bootstrapDraft.dispose(); }
     } finally {
-      if (explicitGpt6High) {
+      if (guardedHigh) {
         document.removeEventListener('pointerdown', interruptModelRecovery, true);
         document.removeEventListener('keydown', interruptModelRecovery, true);
       }

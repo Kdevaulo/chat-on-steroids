@@ -18420,7 +18420,7 @@ describe('the fresh chat the app opened', () => {
    */
   describe('a choice ChatGPT takes back when the picker closes (#2085)', () => {
     const gone = { model: 'gpt-6-thinking', effort: 'medium' }, chosen = { model: 'gpt-6-thinking', effort: 'high' };
-    const run = async (outcomes: Array<{ confirmed: boolean; failure?: string; failedPhase?: string; after?: typeof gone }>,
+    const run = async (outcomes: Array<{ confirmed: boolean; failure?: string; failedPhase?: string; after?: typeof gone; resolved?: typeof gone }>,
       kind: 'worker' | 'resume' = 'worker', model = 'gpt-6-thinking', recovered = false,
       permit = false, proofs = [true, true], interruptFirst = false) => {
       let release!: (value: unknown) => void;
@@ -18442,20 +18442,21 @@ describe('the fresh chat the app opened', () => {
       let picks = 0;
       (live.window as any).CLF_DOM.selectModelSettings = vi.fn(async (_model: string, _effort: string, _current: unknown, diagnostic: (trace: unknown) => void) => {
         const outcome = outcomes[Math.min(picks, outcomes.length - 1)]!;
+        const selectedNative = outcome.resolved ?? (model === 'gpt-6-2-thinking' ? { model, effort: 'high' } : chosen);
         picks++;
         if (interruptFirst && picks === 1) announcement(live!.document);
         diagnostic({ outcome: outcome.confirmed ? 'confirmed' : 'failed', failure: outcome.failure ?? null, failedPhase: outcome.failedPhase ?? null,
-          closed: outcome.failedPhase === 'close', resolved: chosen, selected: chosen, after: outcome.after ?? chosen });
+          closed: outcome.failedPhase === 'close', resolved: selectedNative, selected: selectedNative, after: outcome.after ?? selectedNative });
         return outcome.confirmed;
       });
-      const confirm = vi.fn(async () => proofs.shift() ?? false);
+      const confirm = vi.fn(async (_model: string, _effort: string) => proofs.shift() ?? false);
       (live.window as any).CLF_DOM.confirmCurrentModelSettings = confirm;
       release({ ok: true, command: { id: 'cmd-takeback', type: kind, text: 'Worker task', agent: kind === 'worker' ? 'worker-1' : null,
         model, reasoningEffort: 'high', ...(recovered ? { modelRecoveryUsed: true } : {}) } });
       await settle(600);
       const steps = live.sent.filter(message => message.type === 'command_step').map(message => message.step);
       return { picks, steps, attempts: live.sent.filter(message => message.step === 'model-diagnostic').map(message => message.modelSelection?.attempt), sent: live.sent,
-        url: live.window.location.href, confirmations: confirm.mock.calls.length };
+        url: live.window.location.href, confirmations: confirm.mock.calls.length, confirmationArgs: confirm.mock.calls };
     };
 
     it('selects again once and goes on when the second pick holds', async () => {
@@ -18480,6 +18481,25 @@ describe('the fresh chat the app opened', () => {
       expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
     });
 
+    it('does not silently downgrade a resumed GPT-6.2 High after a repeated native picker take-back', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'close',
+        after: { model: 'gpt-6-2-thinking', effort: 'medium' } }], 'resume', 'gpt-6-2-thinking');
+      expect(seen.picks).toBe(2);
+      expect(seen.steps).not.toContain('model-unconfirmed');
+      expect(seen.steps).not.toContain('inserting');
+      expect(seen.steps).not.toContain('sending');
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
+    });
+
+    it('does not gain a clean-address recovery permit for an unsupported High model', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'close',
+        after: { model: 'gpt-6-2-thinking', effort: 'medium' } }], 'resume', 'gpt-6-2-thinking', false, true);
+      expect(seen.sent.filter(message => message.type === 'model_recovery')).toHaveLength(0);
+      expect(seen.steps).not.toContain('model-unconfirmed');
+      expect(seen.steps).not.toContain('inserting');
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
+    });
+
     it('does not fall back after the one clean-address recovery even when the native picker is unreadable', async () => {
       const seen = await run([{ confirmed: false, failure: 'unreadable', failedPhase: 'open' }], 'resume', 'gpt-6', true);
       expect(seen.picks).toBe(1);
@@ -18497,6 +18517,13 @@ describe('the fresh chat the app opened', () => {
       const seen = await run([{ confirmed: false, failure: 'not-offered', failedPhase: 'resolve' }], 'resume', 'gpt-6');
       expect(seen.steps).toContain('model-unconfirmed');
       expect(seen.steps).toContain('inserting');
+    });
+
+    it('preserves legacy Resume fallback when GPT-6.2 High is genuinely not offered', async () => {
+      const seen = await run([{ confirmed: false, failure: 'not-offered', failedPhase: 'resolve' }], 'resume', 'gpt-6-2-thinking');
+      expect(seen.steps).toContain('model-unconfirmed');
+      expect(seen.steps).toContain('inserting');
+      expect(seen.sent.filter(message => message.type === 'model_recovery')).toHaveLength(0);
     });
 
     it('does not mistake a successful rounded choice for High', async () => {
@@ -18536,6 +18563,41 @@ describe('the fresh chat the app opened', () => {
       expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
       expect(seen.url).not.toContain('/c/');
       expect(seen.sent.filter(message => message.type === 'model_recovery')).toHaveLength(0);
+    });
+
+    it('re-proves explicit GPT-6.2 High before a worker can Send after the composer remounts', async () => {
+      const seen = await run([{ confirmed: true }], 'worker', 'gpt-6-2-thinking', false, false, [false, false]);
+      expect(seen.confirmations).toBeGreaterThanOrEqual(1);
+      expect(seen.steps).not.toContain('sending');
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
+    });
+
+    it('accepts explicit GPT-6.2 High only with the exact later native model proof', async () => {
+      const seen = await run([{ confirmed: true }], 'worker', 'gpt-6-2-thinking', false, false, [true, true]);
+      expect(seen.confirmations).toBe(2);
+      expect(seen.confirmationArgs.every(([model, effort]) => model === 'gpt-6-2-thinking' && effort === 'high')).toBe(true);
+      expect(seen.steps).toContain('sending');
+    });
+
+    it('preserves an intentional native High-to-Max effort rounding and journals only the proven Max', async () => {
+      const rounded = { model: 'gpt-6-2-thinking', effort: 'max' };
+      const seen = await run([{ confirmed: true, resolved: rounded, after: rounded }], 'worker', 'gpt-6-2-thinking',
+        false, false, [true, true]);
+      expect(seen.confirmations).toBe(2);
+      expect(seen.confirmationArgs.every(([model, effort]) => model === rounded.model && effort === rounded.effort)).toBe(true);
+      expect(seen.steps).toContain('sending');
+      await live!.hook.flush();
+      const selections = live!.sent.filter(message => message.type === 'events').flatMap(message => message.entries)
+        .filter(entry => entry.event.kind === 'model_selection');
+      expect(selections).toContainEqual(expect.objectContaining({ event: expect.objectContaining({
+        model: rounded.model, reasoningEffort: rounded.effort }) }));
+    });
+
+    it('does not trust a GPT-6.2 High selection report whose close-read says Medium', async () => {
+      const seen = await run([{ confirmed: true, after: { model: 'gpt-6-2-thinking', effort: 'medium' } }],
+        'worker', 'gpt-6-2-thinking', false, false, [true, true]);
+      expect(seen.steps).not.toContain('sending');
+      expect(seen.sent.find(message => message.type === 'ack')).toMatchObject({ status: 'failed' });
     });
 
     it.each([
