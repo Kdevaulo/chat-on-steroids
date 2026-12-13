@@ -1,13 +1,40 @@
 import { REASONING_EFFORTS } from '../src/shared/session.js';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { getChatModels, requestChatModels, pendingChatModelRequest, observeChatModels, resetChatModelsForTests, configureChatModelDiscovery, startChatModelDiscovery, restoreChatModels, refreshForUnoffered, wantsSelectionCatalog, observeSelectionCatalog } from '../src/main/chat-models.js';
+import { getChatModels, requestChatModels, pendingChatModelRequest, observeChatModels, resetChatModelsForTests, configureChatModelDiscovery, startChatModelDiscovery, restoreChatModels, refreshForUnoffered, wantsSelectionCatalog, observeSelectionCatalog, retryPassiveCatalogOnPageReturn } from '../src/main/chat-models.js';
 import { resumeModelSelection, wakeModelSelection } from '../src/main/resume-model.js';
+import { faultGate } from './helpers.js';
 const saved = vi.hoisted(() => ({ value: null as unknown }));
-vi.mock('../src/main/durable.js', () => ({ readDurable: async () => saved.value, writeDurableSoon: (_name: string, value: unknown) => { saved.value = structuredClone(value); } }));
+vi.mock('../src/main/durable.js', () => ({
+  readDurable: async () => saved.value,
+  writeDurableSoon: (_name: string, value: unknown) => { saved.value = structuredClone(value); },
+  writeDurableNow: async (_name: string, value: unknown) => { saved.value = structuredClone(value); }
+}));
 const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['none', 'medium', 'high', 'xhigh'] }];
 beforeEach(() => { resetChatModelsForTests(); saved.value = null; vi.useFakeTimers(); });
 afterEach(() => vi.useRealTimers());
 describe('durable observed ChatGPT model catalog', () => {
+  it('does not dispatch native Refresh before the retained catalog is durably fenced', async () => {
+    const durable = await import('../src/main/durable.js');
+    const initial = { observedAt: Date.now() - 1000, models };
+    saved.value = initial;
+    await restoreChatModels();
+    const wake = vi.fn(async () => {}), gate = faultGate();
+    configureChatModelDiscovery({ wake, changed: () => {} });
+    const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (_name, value) => {
+      await gate.hold();
+      saved.value = structuredClone(value);
+    });
+    try {
+      await startChatModelDiscovery(true);
+      expect(wake).not.toHaveBeenCalled();
+      await gate.entered;
+      expect(saved.value).toEqual(initial);
+      gate.release();
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+      expect(saved.value).toMatchObject({ models, refreshFailed: true });
+    } finally { gate.release(); write.mockRestore(); }
+  });
+
   it.each([-1, 0, 3_599_999, 3_600_000])('reuses a stored catalog at the exact freshness boundary (age %s)', async age => {
     saved.value = { observedAt: Date.now() - age, models };
     await restoreChatModels();
@@ -18,7 +45,8 @@ describe('durable observed ChatGPT model catalog', () => {
     expect(getChatModels().models).toEqual(eligible ? updated : models);
     expect(pendingChatModelRequest()).toBeNull();
   });
-  it.each([null, { observedAt: -1, models }, { observedAt: 1, models: [{ id: 'bad model', label: 'Invalid', efforts: ['high'] }] }])('does not replace a missing or damaged saved catalog through selection (%j)', async value => {
+  it.each([null, { observedAt: -1, models }, { observedAt: 1, models: [{ id: 'bad model', label: 'Invalid', efforts: ['high'] }] },
+    { observedAt: 1, models, refreshFailed: 'yes' }])('does not replace a missing or damaged saved catalog through selection (%j)', async value => {
     saved.value = value;
     await restoreChatModels();
     expect(wantsSelectionCatalog()).toBe(false);
@@ -26,6 +54,19 @@ describe('durable observed ChatGPT model catalog', () => {
     expect(getChatModels()).toMatchObject({ state: 'unknown', models: [] });
     expect(pendingChatModelRequest()).toBeNull();
     expect(saved.value).toEqual(value);
+  });
+  it('never retries a genuinely unreadable picker or a retained failed refresh as if a page were missing', () => {
+    requestChatModels(false);
+    const unreadable = pendingChatModelRequest()!;
+    observeChatModels({ nonce: unreadable.nonce, models: null, error: 'picker_unavailable' });
+    expect(retryPassiveCatalogOnPageReturn()).toBe(false);
+    requestChatModels(false);
+    observeChatModels({ nonce: pendingChatModelRequest()!.nonce, models });
+    requestChatModels(false);
+    observeChatModels({ nonce: pendingChatModelRequest()!.nonce, waiting: 'page_unreachable' });
+    vi.advanceTimersByTime(120000);
+    expect(getChatModels()).toMatchObject({ state: 'ready', models, error: expect.any(String) });
+    expect(retryPassiveCatalogOnPageReturn()).toBe(false);
   });
   it('gives the first explicit promotion a fresh budget without extending repeated Refresh clicks', () => {
     requestChatModels(false); const passive = pendingChatModelRequest()!;
@@ -78,6 +119,51 @@ describe('durable observed ChatGPT model catalog', () => {
     expect(getChatModels().error).toBeUndefined();
     expect(getLog().some(entry => entry.message.includes(`model discovery observed id=${nonce} models=1`) && entry.message.includes('error=versions_skipped'))).toBe(true);
   });
+  it.each([['effort', true], ['effort', false], ['model', true], ['model', false]] as const)(
+    'retains Resume/Wake across repeated failed Refresh/restart with missing %s, then observes fresh evidence (available: %s)', async (missing, available) => {
+    const requested = { model: 'gpt-example', reasoningEffort: 'high' as const };
+    const oldModels = [{ id: missing === 'effort' ? requested.model : 'other-model', label: 'Old', efforts: ['medium'] }];
+    const fallback = { model: missing === 'effort' ? requested.model : null, reasoningEffort: null };
+    const expectPair = (expected: typeof fallback | typeof requested) => {
+      for (const select of [resumeModelSelection, wakeModelSelection]) expect(select(requested)).toEqual(expected);
+    };
+    saved.value = { observedAt: Date.now() - (available ? 1000 : 3_600_001), models: oldModels };
+    await restoreChatModels();
+    expectPair(fallback);
+    for (const error of ['picker_unavailable', 'picker_close_failed', null] as const) {
+      requestChatModels(false);
+      const pending = pendingChatModelRequest()!;
+      expect(pending.allowOpen).toBe(false);
+      expect(wantsSelectionCatalog()).toBe(false);
+      expect(observeSelectionCatalog(oldModels)).toBe(false);
+      expectPair(requested);
+      if (error === null) vi.advanceTimersByTime(120000);
+      else expect(observeChatModels({ nonce: pending.nonce, models: null, error })).toBe(true);
+      expectPair(requested);
+      expect(saved.value).toMatchObject({ models: oldModels, refreshFailed: true });
+      resetChatModelsForTests();
+      await restoreChatModels();
+      expect(getChatModels()).toMatchObject({ state: 'ready', models: oldModels, error: expect.any(String) });
+      expect(pendingChatModelRequest()).toBeNull();
+      expect(wantsSelectionCatalog()).toBe(true);
+      expectPair(requested);
+      expect(observeSelectionCatalog([...oldModels, ...oldModels])).toBe(false);
+      expect(saved.value).toHaveProperty('refreshFailed', true);
+    }
+    const freshModels = available ? models : [...oldModels, { id: 'new-model', label: 'New Model', efforts: ['high'] }];
+    expect(observeSelectionCatalog(freshModels)).toBe(true);
+    expect(saved.value).toEqual({ observedAt: Date.now(), models: freshModels });
+    resetChatModelsForTests();
+    await restoreChatModels();
+    expect(getChatModels()).toMatchObject({ state: 'ready', models: freshModels });
+    expect(getChatModels().error).toBeUndefined();
+    expect(wantsSelectionCatalog()).toBe(false);
+    expectPair(available ? requested : fallback);
+    requestChatModels(false);
+    expect(observeChatModels({ nonce: pendingChatModelRequest()!.nonce, models: oldModels })).toBe(true);
+    expectPair(fallback);
+  });
+
   it('keeps usable choices through refresh and a failed refresh', () => {
     requestChatModels(); observeChatModels({ nonce: pendingChatModelRequest()!.nonce, models });
     requestChatModels();
@@ -108,6 +194,9 @@ describe('durable observed ChatGPT model catalog', () => {
     requestChatModels();
     observeChatModels({ nonce: pendingChatModelRequest()!.nonce, models: null, error: 'picker_unavailable' });
     expect(getChatModels()).toMatchObject({ state: 'unavailable', models: [], error: expect.stringContaining('native model picker') });
+    for (const select of [resumeModelSelection, wakeModelSelection]) {
+      expect(select({ model: 'gpt-example', reasoningEffort: 'high' })).toEqual({ model: null, reasoningEffort: null });
+    }
   });
   it('rechecks browser startup when an unfinished discovery is explicitly opened again', async () => {
     const wake = vi.fn(async () => {}); configureChatModelDiscovery({ wake, changed: () => {} });
