@@ -853,32 +853,32 @@ it.each(['valid', 'invalid', 'explicit pending', 'fresh', 'existing', 'no eviden
   }
 });
 
-it.each([
-  ['chromium', false, false],
-  ['gecko', true, false],
-  ['chromium', false, true],
-  ['gecko', true, true]
-] as const)('authorizes Send but accepts failed-refresh catalog only from selected Firefox (reporter: %s, recent=%s)',
-  async (engine, chosen, recent) => {
-  const catalog = await import('../src/main/chat-models.js');
-  const { resumeModelSelection, wakeModelSelection } = await import('../src/main/resume-model.js');
-  const previous = getConfig();
-  const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
-  const foreignModels = [{ id: 'other-model', label: 'Other model', efforts: ['medium'] }];
-  const requested = { model: 'gpt-example', reasoningEffort: 'high' as const };
-  const observedAt = Date.now() - (recent ? 60_000 : 3_600_001);
+const retainedModels = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
+const otherModels = [{ id: 'other-model', label: 'Other model', efforts: ['medium'] }];
+const highRequest = { model: 'gpt-example', reasoningEffort: 'high' as const };
+async function withRetainedCatalog(browser: 'chrome' | 'firefox', age: number,
+  check: (catalog: typeof import('../src/main/chat-models.js'), observedAt: number) => Promise<void>) {
+  const catalog = await import('../src/main/chat-models.js'), previous = getConfig(), observedAt = Date.now() - age;
   catalog.resetChatModelsForTests();
   try {
-    await saveConfig({ ...previous, ui: { ...previous.ui, chatBrowser: 'firefox' } });
-    await writeDurableNow('chat-models', { observedAt, models });
-    await catalog.restoreChatModels();
+    await saveConfig({ ...previous, ui: { ...previous.ui, chatBrowser: browser } });
+    await writeDurableNow('chat-models', { observedAt, models: retainedModels }); await catalog.restoreChatModels();
+    await check(catalog, observedAt);
+  } finally {
+    catalog.resetChatModelsForTests(); await writeDurableNow('chat-models', null); await saveConfig(previous);
+  }
+}
+
+it.each([['chromium', false, false], ['gecko', true, false], ['chromium', false, true], ['gecko', true, true]] as const)(
+  'authorizes Send but accepts failed-refresh catalog only from selected Firefox (reporter: %s, recent=%s)', async (engine, chosen, recent) =>
+    withRetainedCatalog('firefox', recent ? 60_000 : 3_600_001, async (catalog, observedAt) => {
+    const { resumeModelSelection, wakeModelSelection } = await import('../src/main/resume-model.js');
     expect(catalog.wantsSelectionCatalog()).toBe(!recent);
     catalog.requestChatModels(false);
-    expect(catalog.observeChatModels({ nonce: catalog.pendingChatModelRequest()!.nonce,
-      models: null, error: 'picker_unavailable' })).toBe(true);
-    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models, error: expect.any(String) });
+    expect(catalog.observeChatModels({ nonce: catalog.pendingChatModelRequest()!.nonce, models: null, error: 'picker_unavailable' })).toBe(true);
+    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: retainedModels, error: expect.any(String) });
     expect(catalog.wantsSelectionCatalog()).toBe(true);
-    for (const select of [resumeModelSelection, wakeModelSelection]) expect(select(requested)).toEqual(requested);
+    for (const select of [resumeModelSelection, wakeModelSelection]) expect(select(highRequest)).toEqual(highRequest);
     const row = await input.enqueueInput({ ...message(null, 'off'), mode: 'auto', model: 'gpt-example', reasoningEffort: 'high' });
     const body = { id: row.id, owner: 'chromium-document', conversationId: null, requiresAuthorization: true };
     const headers = { 'x-extension-host': 'browser', 'x-extension-engine': engine, 'x-extension-browser': (chosen ? 'f' : 'c').repeat(32) };
@@ -886,83 +886,54 @@ it.each([
     expect(claimed.body.input, `claim returned ${claimed.status} ${JSON.stringify(claimed.body)}`).toMatchObject({ id: row.id });
     expect(claimed.body.collectSelectionCatalog).toBe(true);
     // Sending may proceed from another paired browser, but only selected-browser evidence updates the account.
-    expect((await post('/input/claim', { ...body, authorize: true, selectionCatalog: foreignModels }, headers)).body.ok).toBe(true);
-    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: chosen ? foreignModels : models });
+    expect((await post('/input/claim', { ...body, authorize: true, selectionCatalog: otherModels }, headers)).body.ok).toBe(true);
+    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: chosen ? otherModels : retainedModels });
     expect(catalog.getChatModels().observedAt === observedAt).toBe(!chosen);
     expect(Boolean(catalog.getChatModels().error)).toBe(!chosen);
     if (!chosen) expect(logger.getLog().some(entry => entry.message.includes('model discovery selection observation skipped reason=catalog_browser_not_selected'))).toBe(true);
-    for (const select of [resumeModelSelection, wakeModelSelection])
-      expect(select(requested)).toEqual(chosen ? { model: null, reasoningEffort: null } : requested);
+    for (const select of [resumeModelSelection, wakeModelSelection]) expect(select(highRequest)).toEqual(chosen ? { model: null, reasoningEffort: null } : highRequest);
     expect(catalog.pendingChatModelRequest()).toBeNull();
-  } finally {
-    catalog.resetChatModelsForTests();
-    await writeDurableNow('chat-models', null);
-    await saveConfig(previous);
-  }
-});
+  }));
 
-it.each([
-  ['firefox', 'chrome'],
-  ['chrome', 'firefox']
-] as const)('does not adopt catalog when browser selection changes %s → %s mid-body', async (initial, next) => {
-  const catalog = await import('../src/main/chat-models.js');
-  const previous = getConfig();
-  const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
-  const foreignModels = [{ id: 'other-model', label: 'Other model', efforts: ['medium'] }];
-  const observedAt = Date.now() - 3_600_001;
-  let client: http.ClientRequest | undefined;
-  let response: Promise<{ status: number; body: { ok?: boolean } }> | undefined;
-  let restoreProbe = () => {};
-  catalog.resetChatModelsForTests();
+it.each([['firefox', 'chrome'], ['chrome', 'firefox']] as const)(
+  'does not adopt catalog when browser selection changes %s → %s mid-body', async (initial, next) =>
+    withRetainedCatalog(initial, 3_600_001, async (catalog, observedAt) => {
+  let client: http.ClientRequest | undefined, response: Promise<{ status: number; body: { ok?: boolean } }> | undefined, restoreProbe = () => {};
   try {
-    await saveConfig({ ...previous, ui: { ...previous.ui, chatBrowser: initial } });
-    await writeDurableNow('chat-models', { observedAt, models });
-    await catalog.restoreChatModels();
     const row = await input.enqueueInput({ ...message(null, 'off'), mode: 'auto', model: 'gpt-example', reasoningEffort: 'high' });
     const headers = { 'x-extension-host': 'browser', 'x-extension-engine': 'chromium', 'x-extension-browser': 'c'.repeat(32) };
     const claim = { id: row.id, owner: 'racing-document', conversationId: null, requiresAuthorization: true };
     expect((await post('/input/claim', claim, headers)).body.input).toMatchObject({ id: row.id });
-
     const reading = new Promise<void>(resolve => {
       const original = http.IncomingMessage.prototype.on;
-      const probe = vi.spyOn(http.IncomingMessage.prototype, 'on').mockImplementation(function (
-        this: http.IncomingMessage, event: string | symbol, listener: (...args: any[]) => void
-      ) {
+      const probe = vi.spyOn(http.IncomingMessage.prototype, 'on').mockImplementation(function (this: http.IncomingMessage,
+        event: string | symbol, listener: (...args: any[]) => void) {
         const result = original.call(this, event, listener);
         if (this.url === '/input/claim' && event === 'data') resolve();
         return result;
       });
       restoreProbe = () => probe.mockRestore();
     });
-    const payload = Buffer.from(JSON.stringify({ ...claim, authorize: true, selectionCatalog: foreignModels }));
+    const payload = Buffer.from(JSON.stringify({ ...claim, authorize: true, selectionCatalog: otherModels }));
     response = new Promise((resolve, reject) => {
-      client = http.request(`http://127.0.0.1:${bridgePort()}/input/claim`, { method: 'POST', headers: {
-        authorization: `Bearer ${bearer}`, 'content-type': 'application/json',
+      const requestHeaders = { authorization: `Bearer ${bearer}`, 'content-type': 'application/json',
         'content-length': String(payload.length), 'x-extension-version': APP_VERSION,
-        'x-extension-protocol': String(BRIDGE_PROTOCOL), ...headers
-      } }, res => {
+        'x-extension-protocol': String(BRIDGE_PROTOCOL), ...headers };
+      client = http.request(`http://127.0.0.1:${bridgePort()}/input/claim`, { method: 'POST', headers: requestHeaders }, res => {
         const chunks: Buffer[] = [];
-        res.on('data', chunk => chunks.push(Buffer.from(chunk)));
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString()) }));
+        res.on('data', chunk => chunks.push(Buffer.from(chunk))).on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString()) }));
       });
       client.on('error', reject);
       client.write(payload.subarray(0, payload.length - 1));
     });
-    await reading;
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: next } });
+    await reading; await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: next } });
     client!.end(payload.subarray(payload.length - 1));
     expect(await response).toMatchObject({ status: 200, body: { ok: true } });
-    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models, observedAt });
+    expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: retainedModels, observedAt });
     expect(catalog.pendingChatModelRequest()).toBeNull();
-  } finally {
-    restoreProbe();
-    client?.destroy();
-    await response?.catch(() => undefined);
-    catalog.resetChatModelsForTests();
-    await writeDurableNow('chat-models', null);
-    await saveConfig(previous);
-  }
-});
+  } finally { restoreProbe(); client?.destroy(); await response?.catch(() => undefined); }
+  }));
 
 it('refreshes account models after an owned picker failure without authorizing another tab', async () => {
   const catalog = await import('../src/main/chat-models.js');

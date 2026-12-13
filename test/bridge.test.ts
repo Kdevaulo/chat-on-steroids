@@ -11908,41 +11908,29 @@ describe('a worker chat that never opens', () => {
     const cos = { host: 'cos', browser: 'd'.repeat(32) };
     const oldModels = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['medium'] }];
     const freshModels = [{ ...oldModels[0]!, efforts: ['medium', 'high'] }];
-    let catalog: typeof import('../src/main/chat-models.js');
-    let durable: typeof import('../src/main/durable.js');
+    let catalog: typeof import('../src/main/chat-models.js'), durable: typeof import('../src/main/durable.js');
     const select = (chatBrowser: NonNullable<Config['ui']['chatBrowser']>) =>
       saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser } });
     beforeEach(async () => {
-      catalog = await import('../src/main/chat-models.js');
-      durable = await import('../src/main/durable.js');
-      catalog.resetChatModelsForTests();
-      await pair();
-      await select('chrome');
+      catalog = await import('../src/main/chat-models.js'); durable = await import('../src/main/durable.js');
+      catalog.resetChatModelsForTests(); await pair(); await select('chrome');
     });
     afterEach(async () => {
-      vi.useRealTimers();
-      catalog.resetChatModelsForTests();
-      await writeDurableNow('chat-models', null);
-      await saveConfig(suiteConfig);
+      vi.useRealTimers(); catalog.resetChatModelsForTests();
+      await writeDurableNow('chat-models', null); await saveConfig(suiteConfig);
     });
     function post(nonce: string, models: unknown, reporter = chrome) {
-      return request('POST', '/models', { ...reporter, body: {
-        nonce, models, ...(models === null ? { error: 'picker_unavailable' } : {})
-      } });
+      return request('POST', '/models', { ...reporter, body: { nonce, models,
+        ...(models === null ? { error: 'picker_unavailable' } : {}) } });
     }
-    function begin() {
-      catalog.requestChatModels(false);
-      return catalog.pendingChatModelRequest()!.nonce;
-    }
+    function begin() { catalog.requestChatModels(false); return catalog.pendingChatModelRequest()!.nonce; }
     async function retainedRefresh() {
       expect((await post(begin(), oldModels)).status).toBe(200);
-      await flushDurable();
-      return begin();
+      await flushDurable(); return begin();
     }
     async function restartWithHigh() {
       const { resumeModelSelection, wakeModelSelection } = await import('../src/main/resume-model.js');
-      catalog.resetChatModelsForTests();
-      await catalog.restoreChatModels();
+      catalog.resetChatModelsForTests(); await catalog.restoreChatModels();
       expect(catalog.pendingChatModelRequest()).toBeNull();
       expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: oldModels, error: expect.any(String) });
       const requested = { model: 'gpt-example', reasoningEffort: 'high' as const };
@@ -11997,13 +11985,11 @@ describe('a worker chat that never opens', () => {
 
     it('does not overwrite newer picker evidence with an older failed Refresh during disk rename', async () => {
       const nonce = await retainedRefresh(), gate = faultGate();
-      const { promises: fs } = await import('node:fs');
-      const rename = fs.rename;
+      const { promises: fs } = await import('node:fs'), rename = fs.rename;
       let intercepted = false, posted: Promise<Reply> | undefined;
       const probe = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
         if (!intercepted && String(target).endsWith('chat-models.json')) {
-          intercepted = true;
-          await gate.hold();
+          intercepted = true; await gate.hold();
         }
         return rename(source, target);
       });
@@ -12065,8 +12051,7 @@ describe('a worker chat that never opens', () => {
       const nonce = begin(), gate = faultGate();
       const plugins = await import('../src/main/plugin-refresh.js');
       const probe = vi.spyOn(plugins, 'authorizedPluginRefreshPublications').mockImplementation(async () => {
-        await gate.hold();
-        return [];
+        await gate.hold(); return [];
       });
       const pending = request('GET', '/status', chrome);
       try {
@@ -12084,8 +12069,7 @@ describe('a worker chat that never opens', () => {
       expect((await request('GET', '/status', chrome)).body.modelCatalogRequest).toBeNull();
       if (selected === 'firefox') {
         const oversized = await request('POST', '/models', { ...chrome, raw: JSON.stringify({ nonce, a: 'x'.repeat(3 * 1024 * 1024) }) });
-        expect(oversized.status).toBe(413);
-        expect(oversized.body.error).toBe('body_too_large');
+        expect(oversized.status).toBe(413); expect(oversized.body.error).toBe('body_too_large');
         expect(catalog.pendingChatModelRequest()?.nonce).toBe(nonce);
       }
       expect((await post(nonce, freshModels)).status).toBe(409);
@@ -12098,13 +12082,10 @@ describe('a worker chat that never opens', () => {
 
     it.each(['cos', 'firefox'] as const)('retries unreachable startup once on a selected idle %s page', async selected => {
       await select(selected);
-      const chosen = selected === 'cos' ? cos : firefox;
-      const activity = '/activity?conversationId=' + randomUUID();
-      vi.useFakeTimers();
-      const first = begin();
+      const chosen = selected === 'cos' ? cos : firefox, activity = '/activity?conversationId=' + randomUUID();
+      vi.useFakeTimers(); const first = begin();
       expect(catalog.observeChatModels({ nonce: first, waiting: 'page_unreachable' })).toBe(true);
-      vi.advanceTimersByTime(120000);
-      expect(catalog.getChatModels().state).toBe('unavailable');
+      vi.advanceTimersByTime(120000); expect(catalog.getChatModels().state).toBe('unavailable');
       vi.useRealTimers();
       await request('GET', activity + '&generating=0', chrome);
       expect(catalog.pendingChatModelRequest()).toBeNull();
@@ -12117,13 +12098,11 @@ describe('a worker chat that never opens', () => {
       }
       await request('GET', activity + '&generating=0', chosen);
       const second = catalog.pendingChatModelRequest()!;
-      expect(second).toMatchObject({ allowOpen: false });
-      expect(second.nonce).not.toBe(first);
+      expect(second).toMatchObject({ allowOpen: false }); expect(second.nonce).not.toBe(first);
       await request('GET', activity + '&generating=0', chosen);
       expect(catalog.pendingChatModelRequest()?.nonce).toBe(second.nonce);
       expect(catalog.observeChatModels({ nonce: second.nonce, waiting: 'page_unreachable' })).toBe(true);
-      vi.useFakeTimers();
-      vi.setSystemTime(Date.now() + 120001);
+      vi.useFakeTimers(); vi.setSystemTime(Date.now() + 120001);
       expect(catalog.getChatModels().state).toBe('unavailable');
       vi.useRealTimers();
       await request('GET', activity + '&generating=0', chosen);
