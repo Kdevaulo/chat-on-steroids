@@ -895,8 +895,8 @@ it.each([['chromium', false, false], ['gecko', true, false], ['chromium', false,
     expect(catalog.pendingChatModelRequest()).toBeNull();
   }));
 
-it.each([['firefox', 'chrome'], ['chrome', 'firefox']] as const)(
-  'does not adopt catalog when browser selection changes %s → %s mid-body', async (initial, next) =>
+it.each([['firefox', 'chrome', false], ['chrome', 'firefox', false], ['chrome', 'firefox', true]] as const)(
+  'does not adopt catalog when browser selection changes %s → %s mid-body (return: %s)', async (initial, next, returnToStart) =>
     withRetainedCatalog(initial, 3_600_001, async (catalog, observedAt) => {
   let client: http.ClientRequest | undefined, response: Promise<{ status: number; body: { ok?: boolean } }> | undefined, restoreProbe = () => {};
   try {
@@ -928,6 +928,7 @@ it.each([['firefox', 'chrome'], ['chrome', 'firefox']] as const)(
       client.write(payload.subarray(0, payload.length - 1));
     });
     await reading; await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: next } });
+    if (returnToStart) await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: initial } });
     client!.end(payload.subarray(payload.length - 1));
     expect(await response).toMatchObject({ status: 200, body: { ok: true } });
     expect(catalog.getChatModels()).toMatchObject({ state: 'ready', models: retainedModels, observedAt });

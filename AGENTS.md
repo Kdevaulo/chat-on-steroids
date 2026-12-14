@@ -521,7 +521,8 @@ retained catalog is display data, not a fresh denial:
 `resume-model.ts` carries the requested model/effort to native confirmation unchanged, even when
 the old list lacks that model or effort. A successful observation restores availability fallback;
 an unavailable catalog with no choices keeps the existing no-picker fallback. No extra discovery
-or Send is started by this resolver.
+or Send is started by this resolver. Browser-selection generations fence A→B→A catalog replies;
+an idle home page can signal one passive retry through `/settings` without opening or sending.
 Unlike a new worker, a wake whose model the picker cannot confirm is still typed: the page reports
 step `model-unconfirmed` and the bridge logs which model it could not confirm. A Compact & Resume does the
 same (2026-11-01: an abandoned resume stopped its chat for good); its new chat then tries the model once more

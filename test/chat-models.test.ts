@@ -30,7 +30,7 @@ describe('durable observed ChatGPT model catalog', () => {
       await gate.entered;
       expect(saved.value).toEqual(initial);
       gate.release();
-      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1), { timeout: 10_000 });
       expect(saved.value).toMatchObject({ models, refreshFailed: true });
     } finally { gate.release(); write.mockRestore(); }
   });

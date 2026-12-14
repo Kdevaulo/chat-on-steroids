@@ -780,6 +780,9 @@ function adoptCurrentGoalPrompt(config: Config): Config {
 
 let configPath = '';
 let current: Config = defaultConfig();
+// In-memory generation fences A→B→A browser switches that a final id comparison misses.
+let chatBrowserGeneration = 0;
+export function chatBrowserSelectionEpoch(): number { return chatBrowserGeneration; }
 // This run started from conservativeRecoveryConfig. Setup says so beside its access choice, because
 // read-only with no reason given reads as a broken app. Lasts until read-only is switched off.
 let recovered = false;
@@ -990,6 +993,7 @@ async function persistConfig(parsed: Config): Promise<Config> {
   await fs.rename(tmp, configPath);
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.
+  if (current.ui.chatBrowser !== parsed.ui.chatBrowser) chatBrowserGeneration++;
   current = parsed;
   if (!parsed.readOnly) recovered = false;
   return current;

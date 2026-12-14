@@ -5460,10 +5460,10 @@ const HANDLERS = {
    * and is still somewhere a goal can be written, so the sheet above that composer asks for
    * them directly. Read-only, and conversation-free by construction.
    */
-  async settings_get(_message, _sender, source) {
+  async settings_get(message, _sender, source) {
     await load();
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
-    const result = await call('/settings', { method: 'GET' });
+    const result = await call(message.pageIdle === true ? '/settings?pageIdle=1' : '/settings', { method: 'GET' });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
   /** The composer's settings menu, which owns exactly two switches. */

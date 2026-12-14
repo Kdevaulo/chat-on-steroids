@@ -7417,7 +7417,7 @@
     if (settingsPulling) return;
     settingsPulling = true;
     try {
-      const reply = await ask({ type: 'settings_get' });
+      const reply = await ask({ type: 'settings_get', pageIdle: !generating && !CLF_DOM.generating() });
       if (!alive || CLF_DOM.conversationId() || !reply || reply.ok !== true || !reply.data) return;
       context = readContext(reply.data.context) || context;
       if (typeof reply.data.followOutput === 'boolean') followOutput = reply.data.followOutput;

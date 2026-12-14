@@ -3,7 +3,7 @@ import { REASONING_EFFORTS } from '../shared/session.js';
 import { randomUUID } from 'node:crypto';
 import { wakeBrowserWork } from './browser-wake.js';
 import { z } from 'zod';
-import { logInfo } from './logger.js';
+import { logInfo, logWarn } from './logger.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
 const observation = z.object({
@@ -159,12 +159,15 @@ function prepareRefreshFence(): { nonce: string; ready: boolean; work: Promise<b
   const entry: { nonce: string; ready: boolean; work: Promise<boolean> } = {
     nonce, ready: false, work: Promise.resolve(false)
   };
+  logInfo(`model discovery withheld id=${nonce} reason=durability_fence_pending`);
   const retained = { observedAt: catalog.observedAt, models: catalog.models, refreshFailed: true };
   entry.work = writeDurableNow('chat-models', retained).then(() => {
     entry.ready = true;
+    logInfo(`model discovery durability fence released id=${nonce}`);
     if (request?.nonce === nonce) { changed(); wakeBrowserWork(); }
     return true;
   }, () => {
+    logWarn(`model discovery durability fence revoked id=${nonce} reason=local_write_failed`);
     // No browser could have received this nonce through /status or the wake
     // dispatch. Revoke it rather than opening the native picker without a fence.
     if (request?.nonce === nonce) {

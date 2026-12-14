@@ -77,7 +77,7 @@ import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffor
 import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-chats.js';
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
 import { extensionAppearance } from './extension-appearance.js';
-import { effectiveCapabilities, getConfig, updateConfig } from './config.js';
+import { chatBrowserSelectionEpoch, effectiveCapabilities, getConfig, updateConfig } from './config.js';
 import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { isNewer, type Config } from '../shared/types.js';
@@ -3763,12 +3763,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // reading, but defer refusal until the bounded body has been consumed:
     // even an unselected reporter's oversized POST must receive 413 (#2327).
     // Changing from foreign to selected during the body read grants no authority.
-    const reporterAtStart = catalogReporterAllowed(req);
+    const reporterAtStart = catalogReporterAllowed(req), selectionEpoch = chatBrowserSelectionEpoch();
     const observation = await readBody(req);
     // The person may select another browser while the request body is in flight.
     // Neither the start nor the finish may be owned by a different browser.
-    if (!reporterAtStart || !catalogReporterAllowed(req))
+    if (!reporterAtStart || !catalogReporterAllowed(req) || selectionEpoch !== chatBrowserSelectionEpoch()) {
+      noticeRefusal(`catalog-reporter:${browserOf(req) ?? 'unknown'}`, `model discovery catalog report skipped reason=${selectionEpoch !== chatBrowserSelectionEpoch() ? 'browser_selection_changed' : 'catalog_browser_not_selected'}`);
       return json(res, 409, { ok: false, error: 'catalog_browser_not_selected' }, origin);
+    }
     const accepted = observeChatModels(observation);
     if (accepted && observation && typeof observation === 'object' &&
         'models' in observation && (observation as { models: unknown }).models === null) {
@@ -4134,7 +4136,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment'].includes(route) && req.method === 'POST') {
     // A paired companion can own Send without being the browser chosen for account-wide models.
     // Capture catalog provenance before reading the body, as for /models.
-    const catalogReporterAtStart = route === '/input/claim' && catalogReporterAllowed(req);
+    const catalogReporterAtStart = route === '/input/claim' && catalogReporterAllowed(req), catalogSelectionEpoch = chatBrowserSelectionEpoch();
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
@@ -4218,16 +4220,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body.authorize === true) {
       const catalogStatus = ['passive', 'picker_without_enumeration', 'incomplete'].find(status => status === body.selectionCatalogStatus);
       const candidate = (body.selectionCatalog !== undefined || catalogStatus) && !target &&
-        catalogReporterAtStart && catalogReporterAllowed(req)
+        catalogReporterAtStart && catalogReporterAllowed(req) && catalogSelectionEpoch === chatBrowserSelectionEpoch()
         ? (await listInputs()).find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' &&
           row.conversationId === null && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true &&
           !row.branch && !row.lifetime && row.purpose !== 'decision' && !row.recovery) : undefined;
       const ok = await authorizeBrowserInput(body.id, body.owner, target);
       // Browser selection may change while input authorization awaits its durable write.
-      if (ok && candidate && catalogReporterAllowed(req) && body.selectionCatalog !== undefined) observeSelectionCatalog(body.selectionCatalog);
+      if (ok && candidate && catalogReporterAllowed(req) && catalogSelectionEpoch === chatBrowserSelectionEpoch() && body.selectionCatalog !== undefined) observeSelectionCatalog(body.selectionCatalog);
       else if (ok && (body.selectionCatalog !== undefined || catalogStatus) &&
-        (!catalogReporterAtStart || !catalogReporterAllowed(req)))
-        logInfo('model discovery selection observation skipped reason=catalog_browser_not_selected');
+        (!catalogReporterAtStart || !catalogReporterAllowed(req) || catalogSelectionEpoch !== chatBrowserSelectionEpoch()))
+        logInfo(`model discovery selection observation skipped reason=${catalogSelectionEpoch !== chatBrowserSelectionEpoch() ? 'browser_selection_changed' : 'catalog_browser_not_selected'}`);
       else if (ok && candidate && catalogStatus) logInfo(`model discovery selection observation skipped reason=${catalogStatus}`);
       else if (body.selectionCatalog !== undefined) logInfo('model discovery selection observation skipped reason=input_not_owned_or_ineligible');
       return json(res, 200, { ok }, origin);
@@ -5965,6 +5967,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
    * conversation-scoped, so nothing here can be: no objective, no block, no draft.
    */
   if (route === '/settings' && req.method === 'GET') {
+    // An id-less, idle home page polls /settings instead of /activity. It is still
+    // an existing selected ChatGPT page, never evidence to open a tab or Send.
+    if (url.searchParams.get('pageIdle') === '1' && catalogReporterAllowed(req)) retryPassiveCatalogOnPageReturn();
     return json(
       res,
       200,
